@@ -9,7 +9,7 @@ services:
       Budget__DatabasePath: Data/budget.db
       Budget__StatementInboxPath: Data/Statements/Inbox
       Budget__StatementProcessedPath: Data/Statements/Processed
-      Keycloak__Authority: http://192.168.1.66:8090/realms/budget
+      Keycloak__Authority: http://192.168.1.66:8090/realms/homelab
       Keycloak__ClientId: budget-web
       Keycloak__ClientSecret: ${KEYCLOAK_CLIENT_SECRET:-budget-web-secret-change-me}
       Keycloak__AdminUsername: admin
