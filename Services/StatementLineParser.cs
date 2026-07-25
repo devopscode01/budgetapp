@@ -30,13 +30,19 @@ public static class StatementLineParser
         @"(?=\d{1,2}/\d{1,2}/\d{2}(?=[A-Za-z0-9\*#\(\-]))",
         RegexOptions.Compiled);
 
+    /// <summary>
+    /// Singleline so <c>.</c> crosses the '\n' joiner inserted between PDF pages — a transaction blob that
+    /// happens to span a page break (its amount/continuation text lands on the next page) would otherwise
+    /// fail this match entirely and the whole transaction gets silently dropped.
+    /// </summary>
     private static readonly Regex BoaGluedLead = new(
         @"^(?<mo>\d{1,2})/(?<da>\d{1,2})/(?<y>\d{2})(?<rest>.+)$",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled | RegexOptions.Singleline);
 
+    /// <summary>Singleline for the same reason as <see cref="BoaGluedLead"/> — rest must be able to cross a page-break '\n'.</summary>
     private static readonly Regex ChaseBlobLead = new(
         @"^(?<m>\d{1,2})/(?<d>\d{1,2})\s+(?<rest>.+)$",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled | RegexOptions.Singleline);
 
     /// <summary>
     /// BofA text export: MM/DD/YYYY  Description  -Amount  Running_Balance
@@ -48,12 +54,16 @@ public static class StatementLineParser
         RegexOptions.Compiled);
 
     /// <summary>
-    /// Amount at end of a transaction blob (allows <c>...CHARGE337.56</c> with no space).
-    /// Also handles Chase "PURCHASES AND REDEMPTIONS" format where reward points follow the amount:
-    /// <c>AMAZON.COM AMZN.COM/BILLWA 75.36 7,536</c> — the trailing integer is reward points, not an amount.
+    /// First dollar-amount pattern in a transaction blob (allows <c>...CHARGE337.56</c> with no space).
+    /// Matched as the first occurrence rather than anchored to the end of the blob, because trailing
+    /// continuation text glued on with no separating whitespace — Chase's "Order Number 111-..." line,
+    /// reward-point totals, or a statement's "Total ..." summary boilerplate bleeding in from the next
+    /// section — would otherwise make the true amount unreachable from the end and silently drop the
+    /// whole transaction (this previously dropped every Amazon Marketplace line on Chase statements, and
+    /// the last transaction of every section on Bank of America statements).
     /// </summary>
     private static readonly Regex TrailingSignedAmount = new(
-        @"(?<amt>-?\d{1,3}(?:,\d{3})*\.\d{2})(?:\s+[\d,]+)?\s*$",
+        @"(?<amt>-?\d{1,3}(?:,\d{3})*\.\d{2})",
         RegexOptions.Compiled);
 
     public static IReadOnlyList<RawStatementLine> Parse(StatementSource source, string fullText, int defaultYear)
@@ -107,14 +117,15 @@ public static class StatementLineParser
             !fullText.Contains("PAYMENT, CREDITS", StringComparison.OrdinalIgnoreCase))
             return result;
 
-        var parts = ChaseTxnBoundary.Split(fullText);
+        fullText = StripRewardsRedemptionTable(fullText);
+        var parts = SplitOnDateBoundaries(fullText, ChaseTxnBoundary);
         var txns = ExtractChasePartsToLines(parts, defaultYear);
 
         // If the tight-spacing split found nothing, retry with a single-space boundary.
         // Modern Chase PDFs sometimes extract with only one space between the date and description.
         if (txns.Count == 0)
         {
-            var partsSingle = ChaseTxnBoundarySingleSpace.Split(fullText);
+            var partsSingle = SplitOnDateBoundaries(fullText, ChaseTxnBoundarySingleSpace);
             txns = ExtractChasePartsToLines(partsSingle, defaultYear);
         }
 
@@ -142,6 +153,61 @@ public static class StatementLineParser
             result.Add(new RawStatementLine(date, desc, amt));
         }
         return result;
+    }
+
+    /// <summary>
+    /// Splits text at date-boundary lookahead matches, e.g. <c>(?=\d{1,2}/\d{1,2}\s{2,})</c>. A plain
+    /// <c>Regex.Split</c> on that pattern is unsafe: <c>\d{1,2}</c> is ambiguous, so a two-digit month like
+    /// "12/31" also independently matches one character later as "2/31" (day 31 with month "2" — a bogus
+    /// date that later fails <c>TryMakeDate</c> and silently drops the whole transaction). This corrupts
+    /// every transaction dated in October, November, or December. Adjacent matches within
+    /// <see cref="MinDateBoundaryGap"/> characters of each other are the same date reinterpreted with a
+    /// dropped leading digit, not two distinct transactions — real transactions are always separated by a
+    /// full merchant description and amount — so only the first (longest, correct) match of each cluster is kept.
+    /// </summary>
+    private const int MinDateBoundaryGap = 5;
+
+    private static string[] SplitOnDateBoundaries(string text, Regex boundaryRegex)
+    {
+        var starts = new List<int>();
+        var lastKept = int.MinValue / 2;
+        foreach (Match m in boundaryRegex.Matches(text))
+        {
+            if (m.Index - lastKept < MinDateBoundaryGap) continue;
+            starts.Add(m.Index);
+            lastKept = m.Index;
+        }
+
+        if (starts.Count == 0) return [text];
+
+        var parts = new List<string>(starts.Count + 1);
+        if (starts[0] > 0) parts.Add(text[..starts[0]]);
+        for (var i = 0; i < starts.Count; i++)
+        {
+            var end = i + 1 < starts.Count ? starts[i + 1] : text.Length;
+            parts.Add(text[starts[i]..end]);
+        }
+        return parts.ToArray();
+    }
+
+    /// <summary>
+    /// Some Chase rewards cards print a "purchases and redemptions" points-earning table near the
+    /// interest-charges section: Date / reward category (e.g. "AMAZON MARKETPLACE") / $ Amount / Rewards.
+    /// It restates amounts already captured in the real account-activity table (per reward category, not
+    /// per merchant order), with the points count glued directly onto the amount with no separating space
+    /// (e.g. <c>14.761,476</c>). Left in, it produces phantom duplicate transactions with no order/merchant
+    /// detail. The column header extracts as the literal glued string "$ AmountRewards" — a reliable marker
+    /// for the start of this table, ending where the real "ACCOUNT ACTIVITY" section resumes.
+    /// </summary>
+    private static string StripRewardsRedemptionTable(string fullText)
+    {
+        var start = fullText.IndexOf("$ AmountRewards", StringComparison.OrdinalIgnoreCase);
+        if (start < 0) return fullText;
+
+        var end = fullText.IndexOf("ACCOUNT ACTIVITY", start, StringComparison.OrdinalIgnoreCase);
+        return end > start
+            ? fullText.Remove(start, end - start)
+            : fullText[..start];
     }
 
     private static bool ShouldSkipChaseDescription(string desc)
@@ -212,7 +278,7 @@ public static class StatementLineParser
             !fullText.Contains("bankofamerica.com", StringComparison.OrdinalIgnoreCase))
             return result;
 
-        var parts = BoaGluedDateBoundary.Split(fullText);
+        var parts = SplitOnDateBoundaries(fullText, BoaGluedDateBoundary);
         foreach (var part in parts)
         {
             var seg = part.Trim();

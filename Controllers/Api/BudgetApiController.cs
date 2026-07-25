@@ -22,12 +22,23 @@ public record ApiMonthSummary(
     decimal TotalIncome, decimal TotalSpend,
     decimal PrevIncome, decimal PrevSpend,
     IReadOnlyList<ApiCategory> Categories,
-    IReadOnlyList<ApiTransaction> Transactions);
+    IReadOnlyList<ApiTransaction> Transactions,
+    decimal? CashFlowForecast,
+    IReadOnlyList<ApiGoal> Goals,
+    IReadOnlyList<ApiTrendPoint> Trend);
 
 public record ApiCategory(string Name, string Color, decimal Amount, int Count, int Pct);
 
 // Description = display name (alias if set, else original). OriginalDescription = raw bank text (null for manual).
-public record ApiTransaction(int Id, string Date, string Description, string? OriginalDescription, string Category, string Color, decimal Amount);
+public record ApiTransaction(int Id, string Date, string Description, string? OriginalDescription,
+    string Category, string Color, decimal Amount, string? Notes = null, bool IsSplit = false);
+
+public record ApiGoal(int Category, string CategoryName, string Color, decimal Limit, decimal Actual);
+public record ApiTrendPoint(string Month, decimal Spend, decimal Income);
+public record SaveNoteRequest(string? Notes);
+public record SplitPart(int Category, decimal Amount);
+public record SplitRequest(IReadOnlyList<SplitPart> Parts);
+public record UpsertGoalRequest(int Category, decimal Limit);
 
 public record ApiDebt(int Id, string CreditorName, string Type, decimal Balance,
     decimal MinPayment, decimal InterestRate, string? DueDate, string Notes, bool IsActive, string AddedByName);
@@ -178,7 +189,8 @@ public sealed class BudgetApiController(
             t.Id, t.PostedDate.ToString("yyyy-MM-dd"),
             t.Alias ?? t.Description,
             t.Alias != null ? t.Description : null,
-            ResolveCatName(t.Category), ResolveCatColor(t.Category), t.Amount)).ToList();
+            ResolveCatName(t.Category), ResolveCatColor(t.Category), t.Amount,
+            t.Notes, t.IsSplit)).ToList();
 
         var total = vm.TotalSpend > 0 ? vm.TotalSpend : 1m;
         var catDtos = vm.CategoryTotals
@@ -188,8 +200,34 @@ public sealed class BudgetApiController(
                 ResolveCatName(c.Category), ResolveCatColor(c.Category), c.Amount, c.Count,
                 (int)Math.Round(c.Amount / total * 100))).ToList();
 
+        // Budget goals with actual spend
+        var userId = currentUser.UserId;
+        var goals = await db.BudgetGoals.Where(g => g.UserId == userId).AsNoTracking().ToListAsync(ct).ConfigureAwait(false);
+        var goalDtos = goals.Select(g =>
+        {
+            var cat    = (ExpenseCategory)g.Category;
+            var actual = vm.CategoryTotals.FirstOrDefault(c => c.Category == cat)?.Amount ?? 0m;
+            return new ApiGoal(g.Category, ResolveCatName(cat), ResolveCatColor(cat), g.MonthlyLimit, actual);
+        }).ToList();
+
+        // 6-month trend
+        var trendPoints = await spending.GetMonthlyTrendAsync(month, 6, hids, ct).ConfigureAwait(false);
+        var trendDtos = trendPoints.Select(t => new ApiTrendPoint(t.Month.ToString("MMM yy"), t.Spend, t.Income)).ToList();
+
+        // Cash flow forecast
+        decimal? forecast = null;
+        if (vm.TotalIncome > 0 || vm.TotalSpend > 0)
+        {
+            var today       = DateOnly.FromDateTime(DateTime.Today);
+            var daysInMonth = DateTime.DaysInMonth(month.Year, month.Month);
+            var daysPassed  = month.Month == today.Month && month.Year == today.Year ? today.Day : daysInMonth;
+            if (daysPassed > 0)
+                forecast = vm.TotalIncome - vm.TotalSpend / daysPassed * daysInMonth;
+        }
+
         return Ok(new ApiMonthSummary(vm.MonthYm, vm.MonthLabel,
-            vm.TotalIncome, vm.TotalSpend, prevVm.TotalIncome, prevVm.TotalSpend, catDtos, txDtos));
+            vm.TotalIncome, vm.TotalSpend, prevVm.TotalIncome, prevVm.TotalSpend, catDtos, txDtos,
+            forecast, goalDtos, trendDtos));
     }
 
     [HttpPut("transactions/{id:int}")]
@@ -630,7 +668,7 @@ public sealed class BudgetApiController(
     }
 
     [HttpGet("expenses/search")]
-    public async Task<IActionResult> SearchExpenses([FromQuery] string q, [FromQuery] int limit = 30, CancellationToken ct = default)
+    public async Task<IActionResult> SearchExpenses([FromQuery] string q, [FromQuery] int limit = 50, CancellationToken ct = default)
     {
         var (hids, ok) = await VerifyAsync(ct);
         if (!ok) return Forbid();
@@ -638,9 +676,10 @@ public sealed class BudgetApiController(
 
         var search = "%" + q.Trim().Replace("%", @"\%") + "%";
         var txs = await db.ParsedTransactions
-            .Where(t => hids.Contains(t.UserId) &&
+            .Where(t => hids.Contains(t.UserId) && !t.IsSplit &&
                         (EF.Functions.Like(t.Description, search) ||
-                         (t.Alias != null && EF.Functions.Like(t.Alias, search))))
+                         (t.Alias != null && EF.Functions.Like(t.Alias, search)) ||
+                         (t.Notes != null && EF.Functions.Like(t.Notes, search))))
             .OrderByDescending(t => t.PostedDate)
             .Take(limit)
             .AsNoTracking()
@@ -658,8 +697,105 @@ public sealed class BudgetApiController(
             var color   = catId >= 100 && userCatMap.TryGetValue(catId, out var uc2) ? uc2.Color : CatColor(t.Category);
             return new ApiTransaction(t.Id, t.PostedDate.ToString("yyyy-MM-dd"),
                 t.Alias ?? t.Description, t.Alias != null ? t.Description : null,
-                catName, color, t.Amount);
+                catName, color, t.Amount, t.Notes);
         }));
+    }
+
+    // ── Transaction Notes ─────────────────────────────────────────────────────
+
+    [HttpPatch("transactions/{id:int}/note")]
+    public async Task<IActionResult> SaveNote(int id, [FromBody] SaveNoteRequest req, CancellationToken ct)
+    {
+        var (hids, ok) = await VerifyAsync(ct);
+        if (!ok) return Forbid();
+        var tx = await spending.FindTransactionAsync(id, hids, ct).ConfigureAwait(false);
+        if (tx is null) return NotFound();
+        tx.Notes = string.IsNullOrWhiteSpace(req.Notes) ? null : req.Notes.Trim();
+        await spending.SaveAsync(ct).ConfigureAwait(false);
+        return NoContent();
+    }
+
+    // ── Split Transaction ─────────────────────────────────────────────────────
+
+    [HttpPost("transactions/{id:int}/split")]
+    public async Task<IActionResult> SplitTransaction(int id, [FromBody] SplitRequest req, CancellationToken ct)
+    {
+        var (hids, ok) = await VerifyAsync(ct);
+        if (!ok) return Forbid();
+        var tx = await spending.FindTransactionAsync(id, hids, ct).ConfigureAwait(false);
+        if (tx is null || tx.IsSplit) return NotFound();
+
+        var parts = req.Parts.Where(p => p.Amount > 0).ToList();
+        if (parts.Count < 2) return BadRequest(new { error = "Need at least 2 parts to split." });
+
+        tx.IsSplit = true;
+        foreach (var part in parts)
+        {
+            db.Set<ParsedTransaction>().Add(new ParsedTransaction
+            {
+                UserId           = tx.UserId,
+                PostedDate       = tx.PostedDate,
+                Description      = tx.Description,
+                Amount           = part.Amount,
+                Category         = (ExpenseCategory)part.Category,
+                Source           = tx.Source,
+                SourceFileName   = tx.SourceFileName,
+                DedupeHash       = $"{tx.DedupeHash}_split_{part.Category}_{part.Amount}",
+                CategoryOverridden = true,
+                SplitFromId      = tx.Id
+            });
+        }
+        await spending.SaveAsync(ct).ConfigureAwait(false);
+        return NoContent();
+    }
+
+    // ── Budget Goals ──────────────────────────────────────────────────────────
+
+    [HttpGet("goals")]
+    public async Task<IActionResult> GetGoals(CancellationToken ct)
+    {
+        var (_, ok) = await VerifyAsync(ct);
+        if (!ok) return Forbid();
+        var goals = await db.BudgetGoals
+            .Where(g => g.UserId == currentUser.UserId)
+            .AsNoTracking()
+            .ToListAsync(ct).ConfigureAwait(false);
+        return Ok(goals.Select(g => new { g.Category, g.MonthlyLimit }));
+    }
+
+    [HttpPost("goals")]
+    public async Task<IActionResult> UpsertGoal([FromBody] UpsertGoalRequest req, CancellationToken ct)
+    {
+        var (_, ok) = await VerifyAsync(ct);
+        if (!ok) return Forbid();
+        var userId = currentUser.UserId;
+        var existing = await db.BudgetGoals
+            .FirstOrDefaultAsync(g => g.UserId == userId && g.Category == req.Category, ct).ConfigureAwait(false);
+
+        if (req.Limit <= 0)
+        {
+            if (existing is not null) db.BudgetGoals.Remove(existing);
+        }
+        else if (existing is not null)
+        {
+            existing.MonthlyLimit = req.Limit;
+        }
+        else
+        {
+            db.BudgetGoals.Add(new BudgetGoal { UserId = userId, Category = req.Category, MonthlyLimit = req.Limit, CreatedUtc = DateTime.UtcNow });
+        }
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+        return NoContent();
+    }
+
+    [HttpDelete("goals/{category:int}")]
+    public async Task<IActionResult> DeleteGoal(int category, CancellationToken ct)
+    {
+        var (_, ok) = await VerifyAsync(ct);
+        if (!ok) return Forbid();
+        var goal = await db.BudgetGoals.FirstOrDefaultAsync(g => g.UserId == currentUser.UserId && g.Category == category, ct).ConfigureAwait(false);
+        if (goal is not null) { db.BudgetGoals.Remove(goal); await db.SaveChangesAsync(ct).ConfigureAwait(false); }
+        return NoContent();
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────

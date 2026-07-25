@@ -129,6 +129,43 @@
         </div>
     </div>
 
+    @* Files uploaded for this month *@
+    <div class="col-12">
+        <div class="card">
+            <div class="section-title">Files in @monthLabel inbox</div>
+            @if (Model.MonthFiles.Any())
+            {
+                <div class="table-responsive">
+                    <table class="table budget-table table-sm mb-0">
+                        <thead><tr><th>File</th><th class="text-end">Size</th><th class="text-end">Action</th></tr></thead>
+                        <tbody>
+                            @foreach (var f in Model.MonthFiles)
+                            {
+                                <tr>
+                                    <td><code style="font-size:.8rem">@f.FileName</code></td>
+                                    <td class="text-end">@((f.SizeBytes / 1024.0).ToString("N0")) KB</td>
+                                    <td class="text-end">
+                                        <form method="post" asp-action="DeleteFile" class="d-inline"
+                                              onsubmit="return confirm('Delete @f.FileName from the @monthLabel inbox?');">
+                                            @Html.AntiForgeryToken()
+                                            <input type="hidden" name="relativePath" value="@f.RelativePath" />
+                                            <input type="hidden" name="ym" value="@Model.MonthYm" />
+                                            <button type="submit" class="btn btn-sm btn-outline-danger">Delete</button>
+                                        </form>
+                                    </td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+            else
+            {
+                <p style="font-size:.875rem;color:var(--tm)">No PDFs uploaded for @monthLabel yet.</p>
+            }
+        </div>
+    </div>
+
     @* Inbox overview *@
     <div class="col-12">
         <div class="card">

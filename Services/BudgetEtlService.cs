@@ -168,6 +168,63 @@ public sealed class BudgetEtlService(
         return true;
     }
 
+    /// <summary>Lists PDFs under a specific inbox subfolder (e.g. june_2026) with size, for display/delete in the UI.</summary>
+    public IReadOnlyList<InboxFileRow> GetFilesInFolder(string relativeFolder)
+    {
+        var inboxFull = Path.GetFullPath(ResolvePath(_opt.StatementInboxPath));
+        if (!InboxPathGuard.TryGetSafeDirectoryUnderInbox(inboxFull, relativeFolder, out var dir, out _, out _))
+            return [];
+        if (!Directory.Exists(dir))
+            return [];
+
+        return Directory.EnumerateFiles(dir, "*.pdf", SearchOption.AllDirectories)
+            .Select(f => new InboxFileRow(
+                RelativePath: NormalizeRelativePath(Path.GetRelativePath(inboxFull, f)),
+                FileName: Path.GetFileName(f),
+                SizeBytes: new FileInfo(f).Length))
+            .OrderBy(r => r.RelativePath, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    /// <summary>Deletes a single PDF from the inbox, identified by its path relative to the inbox root.</summary>
+    public bool TryDeleteInboxFile(string? relativeFilePath, out string message)
+    {
+        if (string.IsNullOrWhiteSpace(relativeFilePath))
+        {
+            message = "No file specified.";
+            return false;
+        }
+
+        var inboxFull = Path.GetFullPath(ResolvePath(_opt.StatementInboxPath));
+        var dirPart = NormalizeRelativePath(Path.GetDirectoryName(relativeFilePath) ?? "");
+        var fileName = Path.GetFileName(relativeFilePath);
+
+        if (string.IsNullOrEmpty(fileName) ||
+            !fileName.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase) ||
+            fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        {
+            message = "Invalid file name.";
+            return false;
+        }
+
+        if (!InboxPathGuard.TryGetSafeDirectoryUnderInbox(inboxFull, dirPart, out var dir, out _, out var dirError))
+        {
+            message = dirError ?? "Invalid folder.";
+            return false;
+        }
+
+        var fullPath = Path.Combine(dir, fileName);
+        if (!File.Exists(fullPath))
+        {
+            message = $"File not found: {relativeFilePath}";
+            return false;
+        }
+
+        File.Delete(fullPath);
+        message = $"Deleted {relativeFilePath}";
+        return true;
+    }
+
     /// <summary>Lists PDF paths for ETL. <paramref name="inboxSubfolderScope"/> is a path under the inbox (e.g. april_2026), or null for full inbox rules.</summary>
     public (IReadOnlyList<string> Paths, string? ErrorMessage) GetPdfPathsForEtl(string? inboxSubfolderScope)
     {

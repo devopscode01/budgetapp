@@ -43,6 +43,7 @@ public sealed class ImportVm
     public int TransactionsSkipped { get; init; }
     public string? EtlLog { get; init; }
     public IReadOnlyList<string> AvailableMonths { get; init; } = [];
+    public IReadOnlyList<InboxFileRow> MonthFiles { get; init; } = [];
 }
 
 public sealed class ManualVm

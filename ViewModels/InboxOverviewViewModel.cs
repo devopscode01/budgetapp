@@ -2,6 +2,9 @@ namespace BudgetApp.ViewModels;
 
 public sealed record InboxFolderRow(string RelativeFolder, int PdfCount);
 
+/// <summary>A single uploaded PDF, identified by its path relative to the inbox root (used to delete it).</summary>
+public sealed record InboxFileRow(string RelativePath, string FileName, long SizeBytes);
+
 /// <summary>Shows where PDFs live: absolute path, per-folder counts (including custom folders), and samples.</summary>
 public sealed class InboxOverviewViewModel
 {

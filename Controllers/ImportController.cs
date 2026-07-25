@@ -64,6 +64,15 @@ public sealed class ImportController(BudgetEtlService etl, SpendingService spend
 
     [HttpPost]
     [ValidateAntiForgeryToken]
+    public IActionResult DeleteFile(string relativePath, string? ym)
+    {
+        var ok = etl.TryDeleteInboxFile(relativePath, out var message);
+        SetTempData(message, ok, 0, 0, null);
+        return RedirectToAction(nameof(Index), new { ym });
+    }
+
+    [HttpPost]
+    [ValidateAntiForgeryToken]
     public async Task<IActionResult> UploadTxt(
         [FromForm] IFormFile? file,
         string? ym,
@@ -150,16 +159,19 @@ public sealed class ImportController(BudgetEtlService etl, SpendingService spend
     {
         var householdIds = await currentUser.GetHouseholdUserIdsAsync(db, ct).ConfigureAwait(false);
         var available    = await spending.GetAvailableMonthsAsync(householdIds, ct).ConfigureAwait(false);
+        var month        = MonthHelper.ParseMonth(ym);
+        var monthFolder  = MonthInboxFolderFactory.MonthFolderName(month);
         return new ImportVm
         {
-            MonthYm             = MonthHelper.FormatYm(MonthHelper.ParseMonth(ym)),
+            MonthYm             = MonthHelper.FormatYm(month),
             Inbox               = etl.GetInboxOverview(),
             ResultMessage       = msg,
             ResultSuccess       = success,
             TransactionsImported = imported,
             TransactionsSkipped = skipped,
             EtlLog              = etlLog,
-            AvailableMonths     = available
+            AvailableMonths     = available,
+            MonthFiles          = etl.GetFilesInFolder(monthFolder)
         };
     }
 }
