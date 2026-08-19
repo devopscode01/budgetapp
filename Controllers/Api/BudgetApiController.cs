@@ -81,7 +81,8 @@ public sealed class BudgetApiController(
     IHttpClientFactory httpFactory,
     ILogger<BudgetApiController> logger,
     LlmService llm,
-    BudgetEtlService etl) : ControllerBase
+    BudgetEtlService etl,
+    BudgetGoalService goals) : ControllerBase
 {
     // ── Auth ──────────────────────────────────────────────────────────────────
 
@@ -769,24 +770,8 @@ public sealed class BudgetApiController(
     {
         var (_, ok) = await VerifyAsync(ct);
         if (!ok) return Forbid();
-        var userId = currentUser.UserId;
-        var month  = MonthHelper.ParseMonth(req.Ym);
-        var existing = await db.BudgetGoals
-            .FirstOrDefaultAsync(g => g.UserId == userId && g.Category == req.Category && g.Month == month, ct).ConfigureAwait(false);
-
-        if (req.Limit <= 0)
-        {
-            if (existing is not null) db.BudgetGoals.Remove(existing);
-        }
-        else if (existing is not null)
-        {
-            existing.MonthlyLimit = req.Limit;
-        }
-        else
-        {
-            db.BudgetGoals.Add(new BudgetGoal { UserId = userId, Category = req.Category, Month = month, MonthlyLimit = req.Limit, CreatedUtc = DateTime.UtcNow });
-        }
-        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+        var month = MonthHelper.ParseMonth(req.Ym);
+        await goals.UpsertAsync(currentUser.UserId, req.Category, month, req.Limit, ct).ConfigureAwait(false);
         return NoContent();
     }
 

@@ -344,10 +344,21 @@ public sealed class BudgetDbContext(DbContextOptions<BudgetDbContext> options) :
             $"""UPDATE "BudgetGoals" SET "Month" = {currentMonthKey} WHERE "Month" = ''""",
             ct).ConfigureAwait(false);
 
+        // Pre-existing installs had no uniqueness constraint on (UserId, Category); collapse any
+        // duplicates (keep the lowest Id) before the unique index below, or index creation would fail.
         await Database.ExecuteSqlRawAsync(
+            """
+            DELETE FROM "BudgetGoals"
+            WHERE "Id" NOT IN (
+                SELECT MIN("Id") FROM "BudgetGoals" GROUP BY "UserId", "Category", "Month"
+            );
+            """, cancellationToken: ct).ConfigureAwait(false);
+
+        try { await Database.ExecuteSqlRawAsync(
             """
             CREATE UNIQUE INDEX IF NOT EXISTS "IX_BudgetGoals_UserId_Category_Month"
             ON "BudgetGoals" ("UserId", "Category", "Month");
-            """, cancellationToken: ct).ConfigureAwait(false);
+            """, cancellationToken: ct).ConfigureAwait(false); }
+        catch (Microsoft.Data.Sqlite.SqliteException) { /* defensive: dedup above should prevent this */ }
     }
 }

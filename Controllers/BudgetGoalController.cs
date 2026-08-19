@@ -1,47 +1,19 @@
-using BudgetApp.Data;
-using BudgetApp.Models;
 using BudgetApp.Services;
 using BudgetApp.ViewModels;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.EntityFrameworkCore;
 
 namespace BudgetApp.Controllers;
 
 [Authorize]
-public sealed class BudgetGoalController(BudgetDbContext db, CurrentUserService currentUser) : Controller
+public sealed class BudgetGoalController(CurrentUserService currentUser, BudgetGoalService goals) : Controller
 {
     [HttpPost]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> Upsert(int category, decimal limit, string? ym, CancellationToken ct)
     {
-        var userId = currentUser.UserId;
-        var month  = MonthHelper.ParseMonth(ym);
-        var existing = await db.BudgetGoals
-            .FirstOrDefaultAsync(g => g.UserId == userId && g.Category == category && g.Month == month, ct)
-            .ConfigureAwait(false);
-
-        if (limit <= 0)
-        {
-            if (existing is not null) db.BudgetGoals.Remove(existing);
-        }
-        else if (existing is not null)
-        {
-            existing.MonthlyLimit = limit;
-        }
-        else
-        {
-            db.BudgetGoals.Add(new BudgetGoal
-            {
-                UserId       = userId,
-                Category     = category,
-                Month        = month,
-                MonthlyLimit = limit,
-                CreatedUtc   = DateTime.UtcNow
-            });
-        }
-
-        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+        var month = MonthHelper.ParseMonth(ym);
+        await goals.UpsertAsync(currentUser.UserId, category, month, limit, ct).ConfigureAwait(false);
         return RedirectToAction("Index", "Dashboard", new { ym });
     }
 }
