@@ -367,12 +367,16 @@ else if (income == 0 && !Model.Current.Transactions.Any() && !Model.Current.Manu
 </div>
 
 @* ── Budget Goals ─────────────────────────────── *@
+@{ var displayGoals = Model.BudgetGoals.Where(g => (ExpenseCategory)g.Category != ExpenseCategory.Income).ToList(); }
 <div class="card mb-3" id="budgetGoalsSection">
     <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
         <div class="section-title mb-0">Budget Goals</div>
-        <button class="btn btn-sm btn-outline-secondary" type="button" data-bs-toggle="collapse" data-bs-target="#addGoalForm">
-            + Set limit
-        </button>
+        <div class="d-flex gap-2">
+            <a class="btn btn-sm btn-outline-primary" asp-controller="Plan" asp-action="Index" asp-route-ym="@Model.MonthYm">Full Monthly Plan →</a>
+            <button class="btn btn-sm btn-outline-secondary" type="button" data-bs-toggle="collapse" data-bs-target="#addGoalForm">
+                + Set limit
+            </button>
+        </div>
     </div>
 
     <div class="collapse mb-3" id="addGoalForm">
@@ -397,17 +401,17 @@ else if (income == 0 && !Model.Current.Transactions.Any() && !Model.Current.Manu
         <p style="font-size:.75rem;color:var(--tm)" class="mt-1 mb-0">Set limit to 0 to remove a goal.</p>
     </div>
 
-    @if (!Model.BudgetGoals.Any() && !spendCats.Any())
+    @if (!displayGoals.Any() && !spendCats.Any())
     {
         <p style="font-size:.875rem;color:var(--tm)">Import transactions first, then set spending limits per category.</p>
     }
-    else if (!Model.BudgetGoals.Any())
+    else if (!displayGoals.Any())
     {
         <p style="font-size:.875rem;color:var(--tm)">No goals set yet. Click "+ Set limit" to add your first monthly budget target.</p>
     }
     else
     {
-        @foreach (var goal in Model.BudgetGoals)
+        @foreach (var goal in displayGoals)
         {
             var cat      = (ExpenseCategory)goal.Category;
             var catTotal = spendCats.FirstOrDefault(c => c.Category == cat);

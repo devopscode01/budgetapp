@@ -1,6 +1,7 @@
 using BudgetApp.Data;
 using BudgetApp.Models;
 using BudgetApp.Services;
+using BudgetApp.ViewModels;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -15,8 +16,10 @@ public sealed class BudgetGoalController(BudgetDbContext db, CurrentUserService 
     public async Task<IActionResult> Upsert(int category, decimal limit, string? ym, CancellationToken ct)
     {
         var userId = currentUser.UserId;
+        var month  = MonthHelper.ParseMonth(ym);
         var existing = await db.BudgetGoals
-            .FirstOrDefaultAsync(g => g.UserId == userId && g.Category == category, ct).ConfigureAwait(false);
+            .FirstOrDefaultAsync(g => g.UserId == userId && g.Category == category && g.Month == month, ct)
+            .ConfigureAwait(false);
 
         if (limit <= 0)
         {
@@ -32,6 +35,7 @@ public sealed class BudgetGoalController(BudgetDbContext db, CurrentUserService 
             {
                 UserId       = userId,
                 Category     = category,
+                Month        = month,
                 MonthlyLimit = limit,
                 CreatedUtc   = DateTime.UtcNow
             });
@@ -39,16 +43,5 @@ public sealed class BudgetGoalController(BudgetDbContext db, CurrentUserService 
 
         await db.SaveChangesAsync(ct).ConfigureAwait(false);
         return RedirectToAction("Index", "Dashboard", new { ym });
-    }
-
-    [HttpGet]
-    public async Task<IActionResult> Manage(string? ym, CancellationToken ct)
-    {
-        var goals = await db.BudgetGoals
-            .Where(g => g.UserId == currentUser.UserId)
-            .AsNoTracking()
-            .ToListAsync(ct).ConfigureAwait(false);
-        ViewBag.Ym = ym;
-        return View(goals);
     }
 }

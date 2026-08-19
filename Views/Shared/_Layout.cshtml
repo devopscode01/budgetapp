@@ -28,6 +28,8 @@
     <div class="nav-links">
         <a class="nav-link @(ViewContext.RouteData.Values["controller"]?.ToString() == "Dashboard" ? "active" : "")"
            asp-controller="Dashboard" asp-action="Index">Dashboard</a>
+        <a class="nav-link @(ViewContext.RouteData.Values["controller"]?.ToString() == "Plan" ? "active" : "")"
+           asp-controller="Plan" asp-action="Index">Plan</a>
         <a class="nav-link @(ViewContext.RouteData.Values["controller"]?.ToString() == "Spending" ? "active" : "")"
            asp-controller="Spending" asp-action="Index">Spending</a>
         <a class="nav-link @(ViewContext.RouteData.Values["controller"]?.ToString() == "Manual" ? "active" : "")"
@@ -86,6 +88,8 @@
 <div class="mobile-menu" id="mobileMenu" hidden>
     <a class="mobile-nav-link @(ViewContext.RouteData.Values["controller"]?.ToString() == "Dashboard" ? "active" : "")"
        asp-controller="Dashboard" asp-action="Index">Dashboard</a>
+    <a class="mobile-nav-link @(ViewContext.RouteData.Values["controller"]?.ToString() == "Plan" ? "active" : "")"
+       asp-controller="Plan" asp-action="Index">Plan</a>
     <a class="mobile-nav-link @(ViewContext.RouteData.Values["controller"]?.ToString() == "Spending" ? "active" : "")"
        asp-controller="Spending" asp-action="Index">Spending</a>
     <a class="mobile-nav-link @(ViewContext.RouteData.Values["controller"]?.ToString() == "Manual" ? "active" : "")"
@@ -127,7 +131,7 @@
 (function () {
     var STORE = 'bgt-ym';
     // Pages that accept a ?ym parameter
-    var YM_PATHS = ['/', '/dashboard', '/spending', '/manual', '/import'];
+    var YM_PATHS = ['/', '/dashboard', '/plan', '/spending', '/manual', '/import'];
 
     function pad(n) { return String(n).padStart(2, '0'); }
     function fmtYm(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1); }

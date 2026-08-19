@@ -38,7 +38,7 @@ public record ApiTrendPoint(string Month, decimal Spend, decimal Income);
 public record SaveNoteRequest(string? Notes);
 public record SplitPart(int Category, decimal Amount);
 public record SplitRequest(IReadOnlyList<SplitPart> Parts);
-public record UpsertGoalRequest(int Category, decimal Limit);
+public record UpsertGoalRequest(int Category, decimal Limit, string? Ym = null);
 
 public record ApiDebt(int Id, string CreditorName, string Type, decimal Balance,
     decimal MinPayment, decimal InterestRate, string? DueDate, string Notes, bool IsActive, string AddedByName);
@@ -202,7 +202,7 @@ public sealed class BudgetApiController(
 
         // Budget goals with actual spend
         var userId = currentUser.UserId;
-        var goals = await db.BudgetGoals.Where(g => g.UserId == userId).AsNoTracking().ToListAsync(ct).ConfigureAwait(false);
+        var goals = await db.BudgetGoals.Where(g => g.UserId == userId && g.Month == month).AsNoTracking().ToListAsync(ct).ConfigureAwait(false);
         var goalDtos = goals.Select(g =>
         {
             var cat    = (ExpenseCategory)g.Category;
@@ -752,12 +752,13 @@ public sealed class BudgetApiController(
     // ── Budget Goals ──────────────────────────────────────────────────────────
 
     [HttpGet("goals")]
-    public async Task<IActionResult> GetGoals(CancellationToken ct)
+    public async Task<IActionResult> GetGoals(string? ym, CancellationToken ct)
     {
         var (_, ok) = await VerifyAsync(ct);
         if (!ok) return Forbid();
+        var month = MonthHelper.ParseMonth(ym);
         var goals = await db.BudgetGoals
-            .Where(g => g.UserId == currentUser.UserId)
+            .Where(g => g.UserId == currentUser.UserId && g.Month == month)
             .AsNoTracking()
             .ToListAsync(ct).ConfigureAwait(false);
         return Ok(goals.Select(g => new { g.Category, g.MonthlyLimit }));
@@ -769,8 +770,9 @@ public sealed class BudgetApiController(
         var (_, ok) = await VerifyAsync(ct);
         if (!ok) return Forbid();
         var userId = currentUser.UserId;
+        var month  = MonthHelper.ParseMonth(req.Ym);
         var existing = await db.BudgetGoals
-            .FirstOrDefaultAsync(g => g.UserId == userId && g.Category == req.Category, ct).ConfigureAwait(false);
+            .FirstOrDefaultAsync(g => g.UserId == userId && g.Category == req.Category && g.Month == month, ct).ConfigureAwait(false);
 
         if (req.Limit <= 0)
         {
@@ -782,18 +784,19 @@ public sealed class BudgetApiController(
         }
         else
         {
-            db.BudgetGoals.Add(new BudgetGoal { UserId = userId, Category = req.Category, MonthlyLimit = req.Limit, CreatedUtc = DateTime.UtcNow });
+            db.BudgetGoals.Add(new BudgetGoal { UserId = userId, Category = req.Category, Month = month, MonthlyLimit = req.Limit, CreatedUtc = DateTime.UtcNow });
         }
         await db.SaveChangesAsync(ct).ConfigureAwait(false);
         return NoContent();
     }
 
     [HttpDelete("goals/{category:int}")]
-    public async Task<IActionResult> DeleteGoal(int category, CancellationToken ct)
+    public async Task<IActionResult> DeleteGoal(int category, string? ym, CancellationToken ct)
     {
         var (_, ok) = await VerifyAsync(ct);
         if (!ok) return Forbid();
-        var goal = await db.BudgetGoals.FirstOrDefaultAsync(g => g.UserId == currentUser.UserId && g.Category == category, ct).ConfigureAwait(false);
+        var month = MonthHelper.ParseMonth(ym);
+        var goal = await db.BudgetGoals.FirstOrDefaultAsync(g => g.UserId == currentUser.UserId && g.Category == category && g.Month == month, ct).ConfigureAwait(false);
         if (goal is not null) { db.BudgetGoals.Remove(goal); await db.SaveChangesAsync(ct).ConfigureAwait(false); }
         return NoContent();
     }

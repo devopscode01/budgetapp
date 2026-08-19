@@ -26,9 +26,9 @@ public sealed class DashboardController(SpendingService spending, CurrentUserSer
         // 6-month trend
         var trend = await spending.GetMonthlyTrendAsync(month, 6, householdIds, ct).ConfigureAwait(false);
 
-        // Budget goals
+        // Budget goals for this month
         var goals = await db.BudgetGoals
-            .Where(g => g.UserId == userId)
+            .Where(g => g.UserId == userId && g.Month == month)
             .AsNoTracking()
             .ToListAsync(ct).ConfigureAwait(false);
 

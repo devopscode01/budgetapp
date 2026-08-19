@@ -128,7 +128,7 @@ public sealed class BudgetDbContext(DbContextOptions<BudgetDbContext> options) :
 
         modelBuilder.Entity<BudgetGoal>(e =>
         {
-            e.HasIndex(x => x.UserId);
+            e.HasIndex(x => new { x.UserId, x.Category, x.Month }).IsUnique();
             e.Property(x => x.UserId).HasMaxLength(128);
             e.Property(x => x.MonthlyLimit).HasPrecision(18, 2);
         });
@@ -330,10 +330,24 @@ public sealed class BudgetDbContext(DbContextOptions<BudgetDbContext> options) :
             "ALTER TABLE \"ParsedTransactions\" ADD COLUMN \"Notes\" TEXT NULL",
             "ALTER TABLE \"ParsedTransactions\" ADD COLUMN \"IsSplit\" INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE \"ParsedTransactions\" ADD COLUMN \"SplitFromId\" INTEGER NULL",
+            "ALTER TABLE \"BudgetGoals\" ADD COLUMN \"Month\" TEXT NOT NULL DEFAULT ''",
         })
         {
             try { await Database.ExecuteSqlRawAsync(sql, cancellationToken: ct).ConfigureAwait(false); }
             catch (Microsoft.Data.Sqlite.SqliteException ex) when (ex.Message.Contains("duplicate column")) { }
         }
+
+        // BudgetGoals used to apply to every month; carry pre-existing rows forward as this month's plan
+        // so nothing silently disappears, then enforce one goal per category per month going forward.
+        var currentMonthKey = $"{DateTime.UtcNow:yyyy-MM}-01";
+        await Database.ExecuteSqlAsync(
+            $"""UPDATE "BudgetGoals" SET "Month" = {currentMonthKey} WHERE "Month" = ''""",
+            ct).ConfigureAwait(false);
+
+        await Database.ExecuteSqlRawAsync(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS "IX_BudgetGoals_UserId_Category_Month"
+            ON "BudgetGoals" ("UserId", "Category", "Month");
+            """, cancellationToken: ct).ConfigureAwait(false);
     }
 }

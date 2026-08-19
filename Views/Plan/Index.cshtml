@@ -1,0 +1,267 @@
+@model BudgetApp.ViewModels.PlanVm
+@{
+    ViewData["Title"] = "Monthly Plan";
+    ViewData["MonthYm"] = Model.MonthYm;
+
+    var leftover  = Model.PlannedLeftover;
+    var allocPct  = Model.PlannedIncome > 0 ? (double)(Model.TotalPlannedExpenses / Model.PlannedIncome * 100) : 0;
+    var heroState = Model.PlannedIncome == 0 ? "state-nodata" : allocPct < 70 ? "state-good" : allocPct < 90 ? "state-watch" : "state-danger";
+
+    var usedCatIds  = Model.CategoryPlans.Select(c => c.Category).ToHashSet();
+    var addableCats = Model.AvailableCategories.Where(c => !usedCatIds.Contains(c.Id)).ToList();
+
+    var ymParts      = Model.MonthYm.Split('-');
+    var planYear     = int.Parse(ymParts[0]);
+    var planMonthNum = int.Parse(ymParts[1]);
+    var today        = DateOnly.FromDateTime(DateTime.Today);
+    var isCurrentMonth = planYear == today.Year && planMonthNum == today.Month;
+}
+
+@* ── Page header ─────────────────────────────── *@
+<div class="d-flex align-items-center justify-content-between mb-3 flex-wrap gap-2">
+    <div>
+        <h4 class="fw-bold mb-0" style="letter-spacing:-.02em">Monthly Plan</h4>
+        <p class="mb-0" style="font-size:.8125rem;color:var(--tm)">@Model.MonthLabel — set targets before the month starts, compare to actuals as it unfolds</p>
+    </div>
+    <div class="d-flex gap-2 flex-wrap">
+        @if (Model.HasPreviousMonthPlan)
+        {
+            <form method="post" asp-action="CopyPrevious" class="d-inline">
+                @Html.AntiForgeryToken()
+                <input type="hidden" name="ym" value="@Model.MonthYm" />
+                <button type="submit" class="btn btn-sm btn-outline-secondary">
+                    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" style="margin-top:-2px"><path d="M2 6a4 4 0 1 1 1.2 2.86M2 6V3M2 6h3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    Copy last month's plan
+                </button>
+            </form>
+        }
+        <a asp-controller="Dashboard" asp-action="Index" asp-route-ym="@Model.MonthYm"
+           class="btn btn-sm btn-outline-secondary">View Dashboard →</a>
+    </div>
+</div>
+
+@* ── Hero + metric row ───────────────────────── *@
+<div class="row g-3 mb-3">
+    <div class="col-12 col-md-5 col-lg-4">
+        <div class="hero-card @heroState h-100">
+            <div class="hero-label">Planned Left Over</div>
+            <div class="hero-amount">
+                @if (Model.PlannedIncome == 0)
+                {
+                    <span style="opacity:.6">—</span>
+                }
+                else
+                {
+                    @(leftover >= 0 ? leftover.ToString("C0") : "-" + (-leftover).ToString("C0"))
+                }
+            </div>
+            <div class="hero-meta">
+                <span>
+                    <svg width="13" height="13" viewBox="0 0 13 13" fill="none"><path d="M6.5 1.5v5l3 2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="6.5" cy="6.5" r="5.5" stroke="currentColor" stroke-width="1.4"/></svg>
+                    @Model.MonthLabel
+                </span>
+                @if (Model.PlannedIncome > 0)
+                {
+                    <span>@allocPct.ToString("F0")% allocated</span>
+                }
+            </div>
+        </div>
+    </div>
+
+    <div class="col-12 col-md-7 col-lg-8">
+        <div class="row g-3 h-100">
+            <div class="col-6 col-xl-4">
+                <div class="metric-card h-100">
+                    <div class="m-label">Planned Income</div>
+                    <div class="m-value text-success text-money">@Model.PlannedIncome.ToString("C0")</div>
+                    <div class="m-sub">@(Model.ActualIncome > 0 ? Model.ActualIncome.ToString("C0") + " actual so far" : "Not set yet")</div>
+                </div>
+            </div>
+            <div class="col-6 col-xl-4">
+                <div class="metric-card h-100">
+                    <div class="m-label">Category Targets</div>
+                    <div class="m-value text-money">@Model.TotalPlannedExpenses.ToString("C0")</div>
+                    <div class="m-sub">@Model.CategoryPlans.Count(c => c.Planned > 0) categories planned</div>
+                </div>
+            </div>
+            <div class="col-6 col-xl-4">
+                <div class="metric-card h-100">
+                    <div class="m-label">Bills Forecast</div>
+                    <div class="m-value text-money">@Model.TotalBillsForecast.ToString("C0")</div>
+                    <div class="m-sub">Reference — already inside your targets above</div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+@* ── Allocation bar ───────────────────────────── *@
+@if (Model.PlannedIncome > 0 && Model.CategoryPlans.Any(c => c.Planned > 0))
+{
+    var plannedCats = Model.CategoryPlans.Where(c => c.Planned > 0).ToList();
+    <div class="card mb-3">
+        <div class="d-flex justify-content-between align-items-center mb-2">
+            <div class="section-title mb-0">Every Dollar Assigned</div>
+            <span class="text-money" style="font-size:.8rem;color:var(--tm)">
+                @Model.TotalPlannedExpenses.ToString("C0") of @Model.PlannedIncome.ToString("C0") — @(leftover >= 0 ? leftover.ToString("C0") + " left to assign" : (-leftover).ToString("C0") + " over income")
+            </span>
+        </div>
+        <div class="alloc-bar mb-2">
+            @foreach (var c in plannedCats)
+            {
+                var segW = (double)(c.Planned / Model.PlannedIncome * 100);
+                <span class="alloc-seg" style="width:@segW.ToString("F2")%;background:@c.Color" title="@c.Name: @c.Planned.ToString("C0")"></span>
+            }
+        </div>
+        <div class="d-flex gap-3 flex-wrap" style="font-size:.75rem">
+            @foreach (var c in plannedCats.Take(8))
+            {
+                <span style="display:flex;align-items:center;gap:.3rem;color:var(--tm)">
+                    <span style="width:8px;height:8px;border-radius:50%;background:@c.Color;flex-shrink:0"></span>
+                    @c.Name
+                </span>
+            }
+        </div>
+    </div>
+}
+
+@* ── Plan editor: income + category targets ──── *@
+<div class="card mb-3">
+    <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+        <div class="section-title mb-0">Plan Editor</div>
+        @if (addableCats.Any())
+        {
+            <button class="btn btn-sm btn-outline-secondary" type="button" data-bs-toggle="collapse" data-bs-target="#addCatForm">
+                + Add category
+            </button>
+        }
+    </div>
+
+    @if (addableCats.Any())
+    {
+        <div class="collapse mb-3" id="addCatForm">
+            <form method="post" asp-action="Upsert" class="d-flex gap-2 flex-wrap align-items-end p-3" style="background:var(--surface-2);border-radius:var(--radius-sm)">
+                @Html.AntiForgeryToken()
+                <input type="hidden" name="ym" value="@Model.MonthYm" />
+                <div>
+                    <label class="form-label" style="font-size:.8125rem">Category</label>
+                    <select name="category" class="form-select form-select-sm" style="min-width:170px">
+                        @foreach (var c in addableCats)
+                        {
+                            <option value="@c.Id">@c.Name</option>
+                        }
+                    </select>
+                </div>
+                <div>
+                    <label class="form-label" style="font-size:.8125rem">Target ($)</label>
+                    <input type="number" name="limit" min="0" step="10" class="form-control form-control-sm" style="width:120px" placeholder="e.g. 500" />
+                </div>
+                <button type="submit" class="btn btn-sm btn-primary">Save</button>
+            </form>
+        </div>
+    }
+
+    <div class="table-responsive">
+        <table class="table budget-table mb-0 align-middle">
+            <thead>
+                <tr>
+                    <th>Category</th>
+                    <th class="text-end">Planned</th>
+                    <th class="text-end">Actual</th>
+                    <th class="text-end">Remaining</th>
+                    <th style="width:190px"></th>
+                </tr>
+            </thead>
+            <tbody>
+                @* Income — pinned first, its own semantics but same editing pattern *@
+                <tr style="background:color-mix(in srgb, var(--green) 6%, transparent)">
+                    <td>
+                        <span class="cat-badge" style="background:var(--green-subtle);color:var(--green)">
+                            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" style="margin-right:.2em"><path d="M5 8V2M5 2L2 5M5 2l3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                            Income
+                        </span>
+                    </td>
+                    <td class="text-end text-money fw-semibold">@Model.PlannedIncome.ToString("C0")</td>
+                    <td class="text-end text-money fw-semibold text-success">@Model.ActualIncome.ToString("C0")</td>
+                    <td class="text-end text-money" style="color:var(--tf)">@((Model.PlannedIncome - Model.ActualIncome) is var incDiff && incDiff > 0 ? incDiff.ToString("C0") + " expected" : "—")</td>
+                    <td>
+                        <form method="post" asp-action="Upsert" class="d-flex gap-1">
+                            @Html.AntiForgeryToken()
+                            <input type="hidden" name="ym" value="@Model.MonthYm" />
+                            <input type="hidden" name="category" value="@((int)ExpenseCategory.Income)" />
+                            <input type="number" name="limit" min="0" step="10" class="form-control form-control-sm" style="width:100px" value="@(Model.PlannedIncome > 0 ? Model.PlannedIncome.ToString("0.##") : "")" placeholder="0" />
+                            <button type="submit" class="btn btn-sm btn-outline-secondary">Save</button>
+                        </form>
+                    </td>
+                </tr>
+
+                @if (!Model.CategoryPlans.Any())
+                {
+                    <tr>
+                        <td colspan="5" style="font-size:.875rem;color:var(--tm);padding:1rem .5rem">
+                            No category targets yet. Add one above, or copy last month's plan.
+                        </td>
+                    </tr>
+                }
+                else
+                {
+                    @foreach (var row in Model.CategoryPlans)
+                    {
+                        var remaining = row.Planned - row.Actual;
+                        var over      = row.Planned > 0 && row.Actual > row.Planned;
+                        <tr>
+                            <td><span class="cat-badge" style="background:@(row.Color)22;color:@row.Color">@row.Name</span></td>
+                            <td class="text-end text-money">@(row.Planned > 0 ? row.Planned.ToString("C0") : "—")</td>
+                            <td class="text-end text-money" style="@(over ? "color:var(--red);font-weight:600" : "")">@row.Actual.ToString("C0")</td>
+                            <td class="text-end text-money" style="color:@(remaining < 0 ? "var(--red)" : "var(--tf)")">@remaining.ToString("C0")</td>
+                            <td>
+                                <form method="post" asp-action="Upsert" class="d-flex gap-1">
+                                    @Html.AntiForgeryToken()
+                                    <input type="hidden" name="ym" value="@Model.MonthYm" />
+                                    <input type="hidden" name="category" value="@row.Category" />
+                                    <input type="number" name="limit" min="0" step="10" class="form-control form-control-sm" style="width:100px" value="@row.Planned.ToString("0.##")" />
+                                    <button type="submit" class="btn btn-sm btn-outline-secondary">Save</button>
+                                </form>
+                            </td>
+                        </tr>
+                    }
+                }
+            </tbody>
+        </table>
+    </div>
+    <p style="font-size:.75rem;color:var(--tm)" class="mt-2 mb-0">Set a target to 0 and Save to remove it.</p>
+</div>
+
+@* ── Bill Forecast ─────────────────────────────── *@
+<div class="card mb-3">
+    <div class="section-title mb-3">Bill Forecast</div>
+    @if (!Model.Bills.Any())
+    {
+        <p style="font-size:.875rem;color:var(--tm)">No recurring bills configured yet. Add them from the mobile app's Bills tab.</p>
+    }
+    else
+    {
+        <div class="table-responsive">
+            <table class="table budget-table mb-0 align-middle">
+                <thead><tr><th>Bill</th><th>Due</th><th class="text-end">Est. Amount</th><th class="text-end">Status</th></tr></thead>
+                <tbody>
+                    @foreach (var b in Model.Bills.OrderBy(x => x.IsPaid).ThenBy(x => x.DayOfMonth))
+                    {
+                        var dueDate = new DateOnly(planYear, planMonthNum, b.DayOfMonth);
+                        string status; string statusColor;
+                        if (b.IsPaid)                                     { status = "Paid";      statusColor = "var(--green)"; }
+                        else if (isCurrentMonth && dueDate < today)       { status = "Overdue";   statusColor = "var(--red)";   }
+                        else if (isCurrentMonth)                          { status = $"Due {dueDate:MMM d}"; statusColor = "var(--amber)"; }
+                        else                                              { status = "Scheduled"; statusColor = "var(--tm)";    }
+                        <tr>
+                            <td class="fw-medium">@b.Name</td>
+                            <td><span class="cat-badge" style="background:var(--surface-2);color:var(--t2)">@(b.IsEndOfMonth ? "End of month" : $"Day {b.DayOfMonth}")</span></td>
+                            <td class="text-end text-money">@((b.PaidAmount ?? b.Amount)?.ToString("C2") ?? "Variable")</td>
+                            <td class="text-end" style="font-size:.75rem;font-weight:600;color:@statusColor">@status</td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+</div>
