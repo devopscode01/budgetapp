@@ -15,6 +15,7 @@
     var planMonthNum = int.Parse(ymParts[1]);
     var today        = DateOnly.FromDateTime(DateTime.Today);
     var isCurrentMonth = planYear == today.Year && planMonthNum == today.Month;
+    var isPastMonth     = new DateOnly(planYear, planMonthNum, 1) < new DateOnly(today.Year, today.Month, 1);
 }
 
 @* ── Page header ─────────────────────────────── *@
@@ -207,19 +208,20 @@
                 {
                     @foreach (var row in Model.CategoryPlans)
                     {
+                        var hasTarget = row.Planned > 0;
                         var remaining = row.Planned - row.Actual;
-                        var over      = row.Planned > 0 && row.Actual > row.Planned;
+                        var over      = hasTarget && row.Actual > row.Planned;
                         <tr>
                             <td><span class="cat-badge" style="background:@(row.Color)22;color:@row.Color">@row.Name</span></td>
-                            <td class="text-end text-money">@(row.Planned > 0 ? row.Planned.ToString("C0") : "—")</td>
+                            <td class="text-end text-money">@(hasTarget ? row.Planned.ToString("C0") : "—")</td>
                             <td class="text-end text-money" style="@(over ? "color:var(--red);font-weight:600" : "")">@row.Actual.ToString("C0")</td>
-                            <td class="text-end text-money" style="color:@(remaining < 0 ? "var(--red)" : "var(--tf)")">@remaining.ToString("C0")</td>
+                            <td class="text-end text-money" style="color:@(hasTarget && remaining < 0 ? "var(--red)" : "var(--tf)")">@(hasTarget ? remaining.ToString("C0") : "—")</td>
                             <td>
                                 <form method="post" asp-action="Upsert" class="d-flex gap-1">
                                     @Html.AntiForgeryToken()
                                     <input type="hidden" name="ym" value="@Model.MonthYm" />
                                     <input type="hidden" name="category" value="@row.Category" />
-                                    <input type="number" name="limit" min="0" step="10" class="form-control form-control-sm" style="width:100px" value="@row.Planned.ToString("0.##")" />
+                                    <input type="number" name="limit" min="0" step="10" class="form-control form-control-sm" style="width:100px" value="@(hasTarget ? row.Planned.ToString("0.##") : "")" placeholder="0" />
                                     <button type="submit" class="btn btn-sm btn-outline-secondary">Save</button>
                                 </form>
                             </td>
@@ -252,6 +254,7 @@
                         if (b.IsPaid)                                     { status = "Paid";      statusColor = "var(--green)"; }
                         else if (isCurrentMonth && dueDate < today)       { status = "Overdue";   statusColor = "var(--red)";   }
                         else if (isCurrentMonth)                          { status = $"Due {dueDate:MMM d}"; statusColor = "var(--amber)"; }
+                        else if (isPastMonth)                             { status = "Not marked paid"; statusColor = "var(--tm)"; }
                         else                                              { status = "Scheduled"; statusColor = "var(--tm)";    }
                         <tr>
                             <td class="fw-medium">@b.Name</td>
