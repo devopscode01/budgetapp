@@ -136,6 +136,118 @@ public sealed class SpendingService(BudgetDbContext db)
             .ToList();
     }
 
+    /// <summary>
+    /// Surfaces recurring subscriptions and repeat monthly charges by combining explicit Subscriptions
+    /// with merchants charged at a steady amount across 2+ of the last 4 months.
+    /// </summary>
+    public async Task<IReadOnlyList<RecurringChargeVm>> GetRecurringChargesAsync(
+        DateOnly month, IReadOnlyList<string> userIds, CancellationToken ct = default)
+    {
+        var monthStart = new DateOnly(month.Year, month.Month, 1);
+        var windowStart = monthStart.AddMonths(-3);
+        var windowEnd = monthStart.AddMonths(1);
+        var prevMonthStart = monthStart.AddMonths(-1);
+
+        var txns = await db.ParsedTransactions
+            .Where(t => userIds.Contains(t.UserId) && !t.IsSplit && t.Amount > 0 &&
+                        t.PostedDate >= windowStart && t.PostedDate < windowEnd)
+            .AsNoTracking()
+            .ToListAsync(ct).ConfigureAwait(false);
+
+        var manuals = await db.ManualExpenses
+            .Where(m => userIds.Contains(m.UserId) && m.Amount > 0 &&
+                        m.Month >= windowStart && m.Month < windowEnd &&
+                        m.Category == ExpenseCategory.Subscriptions)
+            .AsNoTracking()
+            .ToListAsync(ct).ConfigureAwait(false);
+
+        // Excluded categories for automatic repeat-merchant detection (everyday variable spend or housing/transfers)
+        static bool EligibleForAutoDetect(ExpenseCategory c) =>
+            c.IsSpending() && c is not ExpenseCategory.Mortgage
+                              and not ExpenseCategory.Groceries
+                              and not ExpenseCategory.Dining
+                              and not ExpenseCategory.Transport
+                              and not ExpenseCategory.Water
+                              and not ExpenseCategory.Utilities
+                              and not ExpenseCategory.Insurance;
+
+        static string NormalizeMerchantKey(string raw)
+        {
+            var s = System.Text.RegularExpressions.Regex.Replace(raw.ToUpperInvariant(), @"#\d+|\d{4,}", " ");
+            s = System.Text.RegularExpressions.Regex.Replace(s, @"[^A-Z0-9\s]", " ");
+            s = System.Text.RegularExpressions.Regex.Replace(s, @"\s+", " ").Trim();
+            return s.Length > 24 ? s[..24].Trim() : s;
+        }
+
+        var combined = txns
+            .Where(t => t.Category == ExpenseCategory.Subscriptions || EligibleForAutoDetect(t.Category))
+            .Select(t => new
+            {
+                Display = string.IsNullOrWhiteSpace(t.Alias) ? t.Description : t.Alias!,
+                Key = NormalizeMerchantKey(string.IsNullOrWhiteSpace(t.Alias) ? t.Description : t.Alias!),
+                MonthKey = new DateOnly(t.PostedDate.Year, t.PostedDate.Month, 1),
+                Date = t.PostedDate,
+                Amount = t.Amount,
+                IsSub = t.Category == ExpenseCategory.Subscriptions
+            })
+            .Concat(manuals.Select(m => new
+            {
+                Display = m.Description,
+                Key = NormalizeMerchantKey(m.Description),
+                MonthKey = new DateOnly(m.Month.Year, m.Month.Month, 1),
+                Date = m.Month,
+                Amount = m.Amount,
+                IsSub = true
+            }))
+            .Where(x => x.Key.Length >= 3)
+            .ToList();
+
+        var results = new List<RecurringChargeVm>();
+        foreach (var group in combined.GroupBy(x => x.Key, StringComparer.Ordinal))
+        {
+            var byMonth = group
+                .GroupBy(x => x.MonthKey)
+                .ToDictionary(g => g.Key, g => g.Sum(x => x.Amount));
+
+            var isExplicitSub = group.Any(x => x.IsSub);
+            var inCurrentOrPrev = byMonth.ContainsKey(monthStart) || byMonth.ContainsKey(prevMonthStart);
+            if (!inCurrentOrPrev) continue;
+
+            if (!isExplicitSub)
+            {
+                if (byMonth.Count < 2) continue;
+                var amounts = byMonth.Values.ToList();
+                var avg = amounts.Average();
+                // Require steady recurring amount (within ±15% or ±$3 of average) and reasonable subscription range
+                if (avg < 2m || avg > 500m) continue;
+                var steady = amounts.All(a => Math.Abs(a - avg) <= Math.Max(3m, avg * 0.15m));
+                if (!steady) continue;
+            }
+
+            var latestEntry = group.OrderByDescending(x => x.Date).First();
+            var currentAmt = byMonth.TryGetValue(monthStart, out var cur) ? cur : byMonth[prevMonthStart];
+            decimal? prevAmt = byMonth.ContainsKey(monthStart) && byMonth.TryGetValue(prevMonthStart, out var prev)
+                ? prev
+                : null;
+
+            results.Add(new RecurringChargeVm(
+                Name: latestEntry.Display.Trim(),
+                SearchQuery: latestEntry.Display.Trim(),
+                MonthlyAmount: currentAmt,
+                AnnualCost: currentAmt * 12m,
+                MonthsSeen: byMonth.Count,
+                IsExplicitSubscription: isExplicitSub,
+                PreviousAmount: prevAmt,
+                LastCharged: latestEntry.Date));
+        }
+
+        return results
+            .OrderByDescending(r => r.AnnualCost)
+            .ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase)
+            .Take(12)
+            .ToList();
+    }
+
     private static MonthSpendingVm BuildVm(DateOnly start, List<ParsedTransaction> transactions, List<ManualExpense> manual)
     {
         var categoryTotals = transactions

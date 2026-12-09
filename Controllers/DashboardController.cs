@@ -1,4 +1,5 @@
 using BudgetApp.Data;
+using BudgetApp.Models;
 using BudgetApp.Services;
 using BudgetApp.ViewModels;
 using Microsoft.AspNetCore.Authorization;
@@ -33,21 +34,52 @@ public sealed class DashboardController(SpendingService spending, CurrentUserSer
             .ToListAsync(ct).ConfigureAwait(false);
 
         // Cash flow forecast: project full-month spend from daily rate
+        var today       = DateOnly.FromDateTime(DateTime.Today);
+        var daysInMonth = DateTime.DaysInMonth(month.Year, month.Month);
+        var isCurrentMonth = month.Month == today.Month && month.Year == today.Year;
+        var daysPassed  = isCurrentMonth ? today.Day : daysInMonth;
+
         decimal? forecast = null;
-        if (current.TotalIncome > 0 || current.TotalSpend > 0)
+        if ((current.TotalIncome > 0 || current.TotalSpend > 0) && daysPassed > 0)
         {
-            var today       = DateOnly.FromDateTime(DateTime.Today);
-            var daysInMonth = DateTime.DaysInMonth(month.Year, month.Month);
-            var daysPassed  = month.Month == today.Month && month.Year == today.Year
-                ? today.Day
-                : daysInMonth;
-            if (daysPassed > 0)
-            {
-                var dailyRate      = current.TotalSpend / daysPassed;
-                var projectedSpend = dailyRate * daysInMonth;
-                forecast = current.TotalIncome - projectedSpend;
-            }
+            var dailyRate      = current.TotalSpend / daysPassed;
+            var projectedSpend = dailyRate * daysInMonth;
+            forecast = current.TotalIncome - projectedSpend;
         }
+
+        // Daily cumulative spending pace vs monthly target (planned expense goals if set, else income)
+        var expenseGoalsTotal = goals
+            .Where(g => ((Models.ExpenseCategory)g.Category).IsSpending())
+            .Sum(g => g.MonthlyLimit);
+        var paceTarget = expenseGoalsTotal > 0 ? expenseGoalsTotal : current.TotalIncome;
+
+        var dailySpendByDay = new decimal[daysInMonth + 1];
+        foreach (var tx in current.Transactions.Where(t => t.Category.IsSpending()))
+        {
+            if (tx.PostedDate.Day >= 1 && tx.PostedDate.Day <= daysInMonth)
+                dailySpendByDay[tx.PostedDate.Day] += tx.Amount;
+        }
+        // Manual expenses don't carry a day-of-month, so include them on day 1 of the month
+        var manualSpendTotal = current.ManualExpenses
+            .Where(m => m.Category.IsSpending())
+            .Sum(m => m.Amount);
+        dailySpendByDay[1] += manualSpendTotal;
+
+        var dailyPace = new List<DailyPacePoint>(daysInMonth);
+        decimal running = 0m;
+        decimal? paceDelta = null;
+        for (var day = 1; day <= daysInMonth; day++)
+        {
+            running += dailySpendByDay[day];
+            var ideal = paceTarget > 0 ? Math.Round(paceTarget * day / daysInMonth, 2) : 0m;
+            decimal? actual = day <= daysPassed ? running : null;
+            dailyPace.Add(new DailyPacePoint(day, actual, ideal));
+            if (day == daysPassed && paceTarget > 0)
+                paceDelta = ideal - running;
+        }
+
+        // Recurring charges & subscriptions across recent months
+        var recurring = await spending.GetRecurringChargesAsync(month, householdIds, ct).ConfigureAwait(false);
 
         // Recent months for "Recent Months" section (exclude current)
         var recentMonths = available
@@ -62,16 +94,20 @@ public sealed class DashboardController(SpendingService spending, CurrentUserSer
 
         var vm = new DashboardVm
         {
-            MonthYm         = MonthHelper.FormatYm(month),
-            MonthLabel      = month.ToString("MMMM yyyy"),
-            Current         = current,
-            PrevMonth       = prev,
-            Recent          = recent,
-            AvailableMonths = available,
-            BudgetGoals     = goals,
-            MonthlyTrend    = trend,
+            MonthYm          = MonthHelper.FormatYm(month),
+            MonthLabel       = month.ToString("MMMM yyyy"),
+            Current          = current,
+            PrevMonth        = prev,
+            Recent           = recent,
+            AvailableMonths  = available,
+            BudgetGoals      = goals,
+            MonthlyTrend     = trend,
             CashFlowForecast = forecast,
-            IsFirstMonth    = !available.Any(a => MonthHelper.ParseMonth(a) < month)
+            IsFirstMonth     = !available.Any(a => MonthHelper.ParseMonth(a) < month),
+            DailyPace        = dailyPace,
+            PaceDelta        = paceDelta,
+            PaceTarget       = paceTarget,
+            RecurringCharges = recurring
         };
         return View(vm);
     }

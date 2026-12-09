@@ -4,6 +4,16 @@ namespace BudgetApp.ViewModels;
 
 public sealed record CategoryTotal(ExpenseCategory Category, decimal Amount, int Count);
 public sealed record MonthTrendPoint(DateOnly Month, decimal Spend, decimal Income);
+public sealed record DailyPacePoint(int Day, decimal? ActualCumulative, decimal IdealPace);
+public sealed record RecurringChargeVm(
+    string Name,
+    string SearchQuery,
+    decimal MonthlyAmount,
+    decimal AnnualCost,
+    int MonthsSeen,
+    bool IsExplicitSubscription,
+    decimal? PreviousAmount,
+    DateOnly LastCharged);
 
 public sealed class MonthSpendingVm
 {
@@ -31,6 +41,11 @@ public sealed class DashboardVm
     /// <summary>Projected end-of-month balance (income - estimated full-month spend). Null if not enough data.</summary>
     public decimal? CashFlowForecast { get; init; }
     public bool IsFirstMonth { get; init; }
+    public IReadOnlyList<DailyPacePoint> DailyPace { get; init; } = [];
+    /// <summary>Positive = under even pace so far this month; negative = ahead of pace.</summary>
+    public decimal? PaceDelta { get; init; }
+    public decimal PaceTarget { get; init; }
+    public IReadOnlyList<RecurringChargeVm> RecurringCharges { get; init; } = [];
 }
 
 public sealed class ImportVm

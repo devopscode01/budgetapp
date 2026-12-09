@@ -20,43 +20,54 @@
     };
     string CatLabel(ExpenseCategory c) => c == ExpenseCategory.Uncategorized ? "Other" : c.ToString();
 
-    var income  = Model.Current.TotalIncome;
-    var spent   = Model.Current.TotalSpend;
-    var net     = Model.Current.NetBalance;
+    var income   = Model.Current.TotalIncome;
+    var spent    = Model.Current.TotalSpend;
+    var net      = Model.Current.NetBalance;
     var spendPct = income > 0 ? (double)(spent / income * 100) : 0;
-    var heroState = income == 0 ? "state-nodata" : spendPct < 70 ? "state-good" : spendPct < 90 ? "state-watch" : "state-danger";
 
     var spendCats = Model.Current.CategoryTotals
         .Where(c => c.Category.IsSpending())
         .OrderByDescending(c => c.Amount)
         .ToList();
 
-    // Month-over-month helpers
     var prevIncome = Model.PrevMonth?.TotalIncome ?? 0;
     var prevSpent  = Model.PrevMonth?.TotalSpend  ?? 0;
-    // decimal DeltaPct(decimal cur, decimal prev) => prev == 0 ? 0 : (cur - prev) / prev * 100;
     string DeltaBadge(decimal cur, decimal prev, bool lowerIsBetter = false) {
         if (prev == 0) return "";
         var d = cur - prev;
         if (Math.Abs(d) < 0.01m) return "";
         var good = lowerIsBetter ? d < 0 : d > 0;
-        var col  = good ? "#10B981" : "#EF4444";
+        var col  = good ? "var(--green)" : "var(--red)";
         var sign = d > 0 ? "+" : "";
-        return $"<span style='font-size:.7rem;color:{col};font-weight:600'>{sign}{d:C0} vs last mo</span>";
+        return $"<span style='color:{col}'>{sign}{d:C0} vs last mo</span>";
     }
 
-    // Budget goal lookup
-    var goalMap = Model.BudgetGoals.ToDictionary(g => (ExpenseCategory)g.Category);
-
-    var subs = Model.Current.Transactions
-        .Where(t => t.Category == ExpenseCategory.Subscriptions)
-        .Concat(Model.Current.ManualExpenses
-            .Where(m => m.Category == ExpenseCategory.Subscriptions)
-            .Select(m => new ParsedTransaction { Description = m.Description, Amount = m.Amount }))
-        .GroupBy(t => t.Description, StringComparer.OrdinalIgnoreCase)
-        .Select(g => new { Name = g.Key, Total = g.Sum(t => t.Amount) })
-        .OrderByDescending(x => x.Total)
+    var displayGoals = Model.BudgetGoals
+        .Where(g => ((ExpenseCategory)g.Category).IsSpending() && g.MonthlyLimit > 0)
+        .OrderByDescending(g => g.MonthlyLimit)
         .ToList();
+
+    var goalsUnderCount = displayGoals.Count(g =>
+    {
+        var act = spendCats.FirstOrDefault(c => c.Category == (ExpenseCategory)g.Category)?.Amount ?? 0m;
+        return act <= g.MonthlyLimit;
+    });
+    var goalsTotalLimit = displayGoals.Sum(g => g.MonthlyLimit);
+    var goalsTotalActual = displayGoals.Sum(g =>
+        spendCats.FirstOrDefault(c => c.Category == (ExpenseCategory)g.Category)?.Amount ?? 0m);
+    var goalsRemaining = goalsTotalLimit - goalsTotalActual;
+
+    var allSpendingCategoryOptions = Enum.GetValues<ExpenseCategory>()
+        .Where(c => c.IsSpending() && c != ExpenseCategory.Uncategorized)
+        .ToList();
+
+    var recurringTotalMo = Model.RecurringCharges.Sum(r => r.MonthlyAmount);
+    var recurringTotalYr = Model.RecurringCharges.Sum(r => r.AnnualCost);
+
+    var paceTarget = Model.PaceTarget;
+    var paceRemaining = paceTarget > 0 ? paceTarget - spent : net;
+    var paceUsedPct = paceTarget > 0 ? (double)(spent / paceTarget * 100) : spendPct;
+    var paceTargetLabel = displayGoals.Any() ? "budgeted" : "income";
 }
 
 @* ── Page header ─────────────────────────────── *@
@@ -66,14 +77,16 @@
         <p class="mb-0" style="font-size:.8125rem;color:var(--tm)">Monthly budget summary</p>
     </div>
     <div class="d-flex gap-2 flex-wrap">
-        @if (income == 0)
+        @if (income == 0 && !Model.Current.Transactions.Any())
         {
             <form method="post" asp-controller="Demo" asp-action="Seed">
                 @Html.AntiForgeryToken()
                 <input type="hidden" name="ym" value="@Model.MonthYm" />
-                <button type="submit" class="btn btn-sm btn-primary">Load Demo Account</button>
+                <button type="submit" class="btn btn-sm btn-outline-primary">Load Demo Account</button>
             </form>
         }
+        <a asp-controller="Plan" asp-action="Index" asp-route-ym="@Model.MonthYm"
+           class="btn btn-sm btn-primary">Full Monthly Plan →</a>
         <a asp-controller="Spending" asp-action="Index" asp-route-ym="@Model.MonthYm"
            class="btn btn-sm btn-outline-secondary">View Transactions →</a>
         <button type="button" class="btn btn-sm btn-outline-secondary" id="shareReportBtn"
@@ -96,7 +109,6 @@
                     Share your <strong id="shareMonthLabel"></strong> budget summary. The link is valid for 90 days.
                 </p>
 
-                @* Link tab *@
                 <ul class="nav nav-tabs mb-3" id="shareTabs" style="font-size:.8125rem">
                     <li class="nav-item">
                         <button class="nav-link active" id="tab-link" data-bs-toggle="tab" data-bs-target="#pane-link">Copy Link</button>
@@ -111,10 +123,10 @@
                         <div id="shareLoading" class="text-center py-3" style="font-size:.8125rem;color:var(--tm)">Generating link…</div>
                         <div id="shareLinkRow" class="input-group" style="display:none!important">
                             <input type="text" id="shareLinkInput" class="form-control form-control-sm" readonly
-                                   style="font-size:.8125rem;background:var(--surface-1);color:var(--t1);border-color:var(--border)" />
+                                   style="font-size:.8125rem;background:var(--surface-2);color:var(--t1);border-color:var(--border)" />
                             <button class="btn btn-sm btn-outline-secondary" id="copyLinkBtn" type="button">Copy</button>
                         </div>
-                        <p id="copySuccess" class="mt-2 mb-0" style="font-size:.8125rem;color:#10B981;display:none">✓ Copied to clipboard</p>
+                        <p id="copySuccess" class="mt-2 mb-0" style="font-size:.8125rem;color:var(--green);display:none">✓ Copied to clipboard</p>
                     </div>
 
                     <div class="tab-pane fade" id="pane-users">
@@ -131,11 +143,11 @@
 @if (Model.IsFirstMonth && !Model.Current.Transactions.Any() && !Model.Current.ManualExpenses.Any())
 {
     <div class="card mb-4" style="border:2px dashed var(--border)">
-        <h5 class="fw-semibold mb-1">👋 Welcome — let's set up your budget</h5>
+        <h5 class="fw-semibold mb-1">Welcome — let's set up your budget</h5>
         <p style="font-size:.8125rem;color:var(--tm)" class="mb-3">Follow these 3 steps to get your first month of data in.</p>
         <div class="row g-3">
             <div class="col-md-4">
-                <div style="background:var(--surface-1);border-radius:var(--radius-sm);padding:.875rem">
+                <div style="background:var(--surface-2);border-radius:var(--radius-sm);padding:.875rem">
                     <div style="font-size:.75rem;font-weight:700;color:var(--brand);margin-bottom:.25rem">STEP 1</div>
                     <div class="fw-semibold mb-1" style="font-size:.875rem">Record your income</div>
                     <p style="font-size:.8125rem;color:var(--tm);margin-bottom:.625rem">Add your salary or any income for this month.</p>
@@ -143,24 +155,24 @@
                 </div>
             </div>
             <div class="col-md-4">
-                <div style="background:var(--surface-1);border-radius:var(--radius-sm);padding:.875rem">
+                <div style="background:var(--surface-2);border-radius:var(--radius-sm);padding:.875rem">
                     <div style="font-size:.75rem;font-weight:700;color:var(--brand);margin-bottom:.25rem">STEP 2</div>
-                    <div class="fw-semibold mb-1" style="font-size:.875rem">Import a bank statement</div>
-                    <p style="font-size:.8125rem;color:var(--tm);margin-bottom:.625rem">Upload a PDF, TXT, or screenshot from your bank.</p>
-                    <a asp-controller="Import" asp-action="Index" asp-route-ym="@Model.MonthYm" class="btn btn-sm btn-outline-secondary">Import statement →</a>
+                    <div class="fw-semibold mb-1" style="font-size:.875rem">Sync or import transactions</div>
+                    <p style="font-size:.8125rem;color:var(--tm);margin-bottom:.625rem">Connect Chase or Bank of America via Plaid, or upload CSV/PDF statements.</p>
+                    <a asp-controller="Import" asp-action="Index" asp-route-ym="@Model.MonthYm" class="btn btn-sm btn-outline-secondary">Connect or import →</a>
                 </div>
             </div>
             <div class="col-md-4">
-                <div style="background:var(--surface-1);border-radius:var(--radius-sm);padding:.875rem">
+                <div style="background:var(--surface-2);border-radius:var(--radius-sm);padding:.875rem">
                     <div style="font-size:.75rem;font-weight:700;color:var(--brand);margin-bottom:.25rem">STEP 3</div>
                     <div class="fw-semibold mb-1" style="font-size:.875rem">Set spending goals</div>
                     <p style="font-size:.8125rem;color:var(--tm);margin-bottom:.625rem">Set monthly limits per category to stay on track.</p>
-                    <a href="#budgetGoalsSection" class="btn btn-sm btn-outline-secondary">Set goals →</a>
+                    <a asp-controller="Plan" asp-action="Index" asp-route-ym="@Model.MonthYm" class="btn btn-sm btn-outline-secondary">Set monthly plan →</a>
                 </div>
             </div>
         </div>
         <div class="mt-3 pt-3" style="border-top:1px solid var(--border);font-size:.8125rem;color:var(--tm)">
-            Or try the demo to see how it looks with real data:
+            Or try the demo to see how it looks with sample data:
             <form method="post" asp-controller="Demo" asp-action="Seed" class="d-inline ms-2">
                 @Html.AntiForgeryToken()
                 <input type="hidden" name="ym" value="@Model.MonthYm" />
@@ -172,372 +184,517 @@
 else if (income == 0 && !Model.Current.Transactions.Any() && !Model.Current.ManualExpenses.Any())
 {
     <div class="demo-banner mb-4">
-        <div class="demo-icon">💡</div>
         <div class="demo-body">
             <div class="demo-title">No data for @Model.MonthLabel</div>
-            <div class="demo-desc">Add income or import a statement to get started.</div>
+            <div class="demo-desc">Sync your banks, upload a statement, or add income to get started.</div>
         </div>
-        <form method="post" asp-controller="Demo" asp-action="Seed" class="flex-shrink-0">
-            @Html.AntiForgeryToken()
-            <input type="hidden" name="ym" value="@Model.MonthYm" />
-            <button type="submit" class="btn btn-primary">Try Demo →</button>
-        </form>
+        <div class="d-flex gap-2 flex-shrink-0">
+            <a asp-controller="Import" asp-action="Index" asp-route-ym="@Model.MonthYm" class="btn btn-sm btn-primary">Sync / Import →</a>
+            <form method="post" asp-controller="Demo" asp-action="Seed">
+                @Html.AntiForgeryToken()
+                <input type="hidden" name="ym" value="@Model.MonthYm" />
+                <button type="submit" class="btn btn-sm btn-outline-secondary">Try Demo</button>
+            </form>
+        </div>
     </div>
 }
 
-@* ── Hero + metric row ───────────────────────── *@
+@* ── Row 1: Safe to Spend Pace + Cash Flow & 6-Month Trend ── *@
 <div class="row g-3 mb-3">
-    @* Safe to Spend Hero *@
-    <div class="col-12 col-md-5 col-lg-4">
-        <div class="hero-card @heroState h-100">
-            <div class="hero-label">Safe to Spend</div>
-            <div class="hero-amount">
-                @if (income == 0)
+    <div class="col-12 col-lg-6">
+        <div class="card h-100 d-flex flex-column">
+            <div class="d-flex justify-content-between align-items-center mb-2">
+                <div class="section-title mb-0">Safe to Spend Pace</div>
+                @if (Model.PaceDelta.HasValue)
                 {
-                    <span style="opacity:.6">—</span>
+                    var under = Model.PaceDelta.Value >= 0;
+                    <span class="dash-pace-pill @(under ? "is-under" : "is-over")">
+                        @(under
+                            ? $"{Model.PaceDelta.Value:C0} under pace"
+                            : $"{(-Model.PaceDelta.Value):C0} over pace")
+                    </span>
                 }
                 else
                 {
-                    @(net >= 0 ? net.ToString("C0") : "-" + (-net).ToString("C0"))
+                    <a asp-controller="Spending" asp-action="Index" asp-route-ym="@Model.MonthYm"
+                       style="font-size:.75rem;font-weight:600;text-decoration:none">Transactions →</a>
                 }
             </div>
-            <div class="hero-meta">
-                <span>
-                    <svg width="13" height="13" viewBox="0 0 13 13" fill="none"><path d="M6.5 1.5v5l3 2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="6.5" cy="6.5" r="5.5" stroke="currentColor" stroke-width="1.4"/></svg>
-                    @Model.MonthLabel
-                </span>
-                @if (income > 0)
+
+            <div class="text-center mb-2">
+                @if (paceTarget == 0 && spent == 0)
                 {
-                    <span>@spendPct.ToString("F0")% spent</span>
+                    <div class="dash-pace-amount" style="opacity:.45">—</div>
+                    <div class="dash-pace-sub mt-1">Add income or set a monthly plan to track spending pace</div>
+                }
+                else if (paceTarget > 0)
+                {
+                    <div class="dash-pace-amount @(paceRemaining < 0 ? "text-danger" : "")">
+                        @(paceRemaining >= 0 ? $"{paceRemaining:C0} left" : $"{(-paceRemaining):C0} over")
+                    </div>
+                    <div class="dash-pace-sub mt-1">
+                        @spent.ToString("C0") spent of @paceTarget.ToString("C0") @paceTargetLabel · @paceUsedPct.ToString("F0")% used
+                    </div>
+                }
+                else
+                {
+                    <div class="dash-pace-amount">@spent.ToString("C0") spent</div>
+                    <div class="dash-pace-sub mt-1">
+                        Set monthly targets in <a asp-controller="Plan" asp-action="Index" asp-route-ym="@Model.MonthYm">Monthly Plan</a> to see remaining room
+                    </div>
                 }
             </div>
+
+            @if (Model.DailyPace.Any() && (spent > 0 || paceTarget > 0))
+            {
+                <div style="height:135px;position:relative" class="my-1">
+                    <canvas id="paceChart"></canvas>
+                </div>
+            }
+
+            @if (income > 0 && spendCats.Any())
+            {
+                <div class="mt-auto pt-3" style="border-top:1px solid var(--border-sub)">
+                    <div class="d-flex justify-content-between align-items-center mb-1">
+                        <span style="font-size:.75rem;font-weight:600;color:var(--t2)">Every Dollar Assigned</span>
+                        <span class="text-money" style="font-size:.75rem;font-weight:600;color:@(net >= 0 ? "var(--green)" : "var(--red)")">
+                            @(net >= 0 ? net.ToString("C0") + " remaining" : (-net).ToString("C0") + " over income")
+                        </span>
+                    </div>
+                    <div class="alloc-bar">
+                        @foreach (var cat in spendCats)
+                        {
+                            var segW = (double)(cat.Amount / income * 100);
+                            <a asp-controller="Spending" asp-action="Index" asp-route-ym="@Model.MonthYm" asp-route-category="@CatLabel(cat.Category)"
+                               class="alloc-seg" style="width:@segW.ToString("F2")%;background:@CatColor(cat.Category);display:block;text-decoration:none"
+                               title="@CatLabel(cat.Category): @cat.Amount.ToString("C0")"></a>
+                        }
+                    </div>
+                </div>
+            }
         </div>
     </div>
 
-    @* Metrics *@
-    <div class="col-12 col-md-7 col-lg-8">
-        <div class="row g-3 h-100">
-            <div class="col-6 col-xl-3">
+    <div class="col-12 col-lg-6">
+        <div class="card h-100 d-flex flex-column">
+            <div class="d-flex justify-content-between align-items-center mb-2">
+                <div class="section-title mb-0">Cash Flow &amp; 6-Month Trend</div>
+                <span class="dash-kpi-delta">@Html.Raw(DeltaBadge(spent, prevSpent, lowerIsBetter: true))</span>
+            </div>
+
+            <div class="dash-kpi-strip">
                 <a asp-controller="Spending" asp-action="Index" asp-route-ym="@Model.MonthYm" asp-route-category="Income"
-                   class="metric-card h-100" title="View income transactions">
-                    <div class="m-label">Income</div>
-                    <div class="m-value text-success text-money">@income.ToString("C0")</div>
-                    <div class="m-sub">@Html.Raw(DeltaBadge(income, prevIncome))</div>
+                   class="dash-kpi-cell" title="View income">
+                    <div class="dash-kpi-lbl">Income</div>
+                    <div class="dash-kpi-val text-success">@income.ToString("C0")</div>
+                    <div class="dash-kpi-delta">@Html.Raw(DeltaBadge(income, prevIncome))</div>
                 </a>
-            </div>
-            <div class="col-6 col-xl-3">
                 <a asp-controller="Spending" asp-action="Index" asp-route-ym="@Model.MonthYm"
-                   class="metric-card h-100" title="View all spending">
-                    <div class="m-label">Spent</div>
-                    <div class="m-value text-money">@spent.ToString("C0")</div>
-                    <div class="m-sub">@Html.Raw(DeltaBadge(spent, prevSpent, lowerIsBetter: true))</div>
+                   class="dash-kpi-cell" title="View all spending">
+                    <div class="dash-kpi-lbl">Spent</div>
+                    <div class="dash-kpi-val">@spent.ToString("C0")</div>
+                    <div class="dash-kpi-delta">@(Model.Current.Transactions.Count + Model.Current.ManualExpenses.Count) items</div>
                 </a>
-            </div>
-            <div class="col-6 col-xl-3">
                 <a asp-controller="Spending" asp-action="Index" asp-route-ym="@Model.MonthYm"
-                   class="metric-card h-100" title="View transactions">
-                    <div class="m-label">Net Balance</div>
-                    <div class="m-value text-money @(net >= 0 ? "text-success" : "text-danger")">
+                   class="dash-kpi-cell" title="View net balance">
+                    <div class="dash-kpi-lbl">Net Balance</div>
+                    <div class="dash-kpi-val @(net >= 0 ? "text-success" : "text-danger")">
                         @(net >= 0 ? "+" : "")@net.ToString("C0")
                     </div>
-                    <div class="m-sub">@(net >= 0 ? "Under budget" : "Over budget") ↗</div>
+                    <div class="dash-kpi-delta">@(net >= 0 ? "Under income" : "Over income")</div>
                 </a>
-            </div>
-            @if (Model.CashFlowForecast.HasValue)
-            {
-                var fcv = Model.CashFlowForecast.Value;
-                <div class="col-6 col-xl-3">
-                    <div class="metric-card h-100">
-                        <div class="m-label">Month Forecast</div>
-                        <div class="m-value text-money @(fcv >= 0 ? "text-success" : "text-danger")">
+                @if (Model.CashFlowForecast.HasValue)
+                {
+                    var fcv = Model.CashFlowForecast.Value;
+                    <div class="dash-kpi-cell">
+                        <div class="dash-kpi-lbl">Forecast</div>
+                        <div class="dash-kpi-val @(fcv >= 0 ? "text-success" : "text-danger")">
                             @(fcv >= 0 ? "+" : "")@fcv.ToString("C0")
                         </div>
-                        <div class="m-sub" style="font-size:.7rem;color:var(--tm)">projected end-of-month</div>
+                        <div class="dash-kpi-delta">end of month</div>
                     </div>
+                }
+                else
+                {
+                    <div class="dash-kpi-cell">
+                        <div class="dash-kpi-lbl">Forecast</div>
+                        <div class="dash-kpi-val" style="opacity:.45">—</div>
+                        <div class="dash-kpi-delta">projected</div>
+                    </div>
+                }
+            </div>
+
+            @if (Model.MonthlyTrend.Any(t => t.Spend > 0 || t.Income > 0))
+            {
+                <div style="height:165px;position:relative" class="mt-auto">
+                    <canvas id="trendChart"></canvas>
                 </div>
             }
             else
             {
-                <div class="col-6 col-xl-3">
-                    <a asp-controller="Spending" asp-action="Index" asp-route-ym="@Model.MonthYm"
-                       class="metric-card h-100" title="View all transactions">
-                        <div class="m-label">Transactions</div>
-                        <div class="m-value">@(Model.Current.Transactions.Count + Model.Current.ManualExpenses.Count)</div>
-                        <div class="m-sub">@Model.Current.Transactions.Count imported ↗</div>
-                    </a>
+                <div class="d-flex align-items-center justify-content-center flex-grow-1" style="min-height:140px">
+                    <p class="text-muted mb-0" style="font-size:.875rem">Trend appears once transactions are imported.</p>
                 </div>
             }
         </div>
     </div>
 </div>
 
-@* ── YNAB zero-based allocation bar ──────────── *@
-@if (income > 0 && spendCats.Any())
-{
-    <div class="card mb-3">
-        <div class="d-flex justify-content-between align-items-center mb-2">
-            <div class="section-title mb-0">Every Dollar Assigned (YNAB)</div>
-            <span class="text-money" style="font-size:.8rem;color:var(--tm)">
-                @spent.ToString("C0") of @income.ToString("C0") — @(net >= 0 ? net.ToString("C0") + " remaining" : (-net).ToString("C0") + " over")
-            </span>
-        </div>
-        <div class="alloc-bar mb-2">
-            @foreach (var cat in spendCats)
+@* ── Row 2: Budget Goals (above the fold) + Spending by Category & Distribution ── *@
+<div class="row g-3 mb-3">
+    <div class="col-12 col-lg-6">
+        <div class="card h-100 d-flex flex-column" id="budgetGoalsSection">
+            <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
+                <div class="section-title mb-0">Budget Goals</div>
+                <div class="d-flex gap-2">
+                    <button class="btn btn-sm btn-outline-secondary" type="button" data-bs-toggle="collapse" data-bs-target="#addGoalForm">
+                        + Set limit
+                    </button>
+                    <a class="btn btn-sm btn-outline-primary" asp-controller="Plan" asp-action="Index" asp-route-ym="@Model.MonthYm">Edit plan →</a>
+                </div>
+            </div>
+
+            <div class="collapse mb-3" id="addGoalForm">
+                <form method="post" asp-controller="BudgetGoal" asp-action="Upsert" class="d-flex gap-2 flex-wrap align-items-end p-2 rounded" style="background:var(--surface-2);border:1px solid var(--border)">
+                    @Html.AntiForgeryToken()
+                    <input type="hidden" name="ym" value="@Model.MonthYm" />
+                    <div>
+                        <label class="form-label mb-1" style="font-size:.75rem">Category</label>
+                        <select name="category" class="form-select form-select-sm" style="min-width:140px">
+                            @foreach (var cat in allSpendingCategoryOptions)
+                            {
+                                <option value="@((int)cat)">@CatLabel(cat)</option>
+                            }
+                        </select>
+                    </div>
+                    <div>
+                        <label class="form-label mb-1" style="font-size:.75rem">Monthly limit ($)</label>
+                        <input type="number" name="limit" min="0" step="10" class="form-control form-control-sm" style="width:120px" placeholder="e.g. 500" required />
+                    </div>
+                    <button type="submit" class="btn btn-sm btn-primary">Save</button>
+                </form>
+                <p style="font-size:.75rem;color:var(--tm)" class="mt-1 mb-0">Set limit to 0 to remove a goal.</p>
+            </div>
+
+            @if (!displayGoals.Any())
             {
-                var segW = income > 0 ? (double)(cat.Amount / income * 100) : 0;
-                <a asp-controller="Spending" asp-action="Index" asp-route-ym="@Model.MonthYm" asp-route-category="@CatLabel(cat.Category)"
-                   class="alloc-seg" style="width:@segW.ToString("F2")%;background:@CatColor(cat.Category);display:block;text-decoration:none"
-                   title="@CatLabel(cat.Category): @cat.Amount.ToString("C0") — click to view"></a>
+                <div class="d-flex flex-column justify-content-center flex-grow-1 py-3">
+                    <p style="font-size:.875rem;color:var(--tm)" class="mb-2">
+                        No monthly category limits set for @Model.MonthLabel yet.
+                    </p>
+                    <div class="d-flex gap-2 flex-wrap">
+                        <button class="btn btn-sm btn-primary" type="button" data-bs-toggle="collapse" data-bs-target="#addGoalForm">
+                            + Set your first limit
+                        </button>
+                        <a asp-controller="Plan" asp-action="Index" asp-route-ym="@Model.MonthYm" class="btn btn-sm btn-outline-secondary">
+                            Build full monthly plan →
+                        </a>
+                    </div>
+                </div>
             }
-        </div>
-        <div class="d-flex gap-3 flex-wrap" style="font-size:.75rem">
-            @foreach (var cat in spendCats.Take(6))
+            else
             {
-                <span style="display:flex;align-items:center;gap:.3rem;color:var(--tm)">
-                    <span style="width:8px;height:8px;border-radius:50%;background:@CatColor(cat.Category);flex-shrink:0"></span>
-                    @CatLabel(cat.Category)
-                </span>
-            }
-            @if (spendCats.Count > 6)
-            {
-                <span style="color:var(--tf)">+@(spendCats.Count - 6) more</span>
+                <div>
+                    @foreach (var goal in displayGoals)
+                    {
+                        var cat      = (ExpenseCategory)goal.Category;
+                        var catTotal = spendCats.FirstOrDefault(c => c.Category == cat);
+                        var actual   = catTotal?.Amount ?? 0m;
+                        var pct      = goal.MonthlyLimit > 0 ? Math.Min((double)(actual / goal.MonthlyLimit * 100), 100) : 0;
+                        var rem      = goal.MonthlyLimit - actual;
+                        var over     = rem < 0;
+                        var barColor = over ? "var(--red)" : pct >= 85 ? "var(--amber)" : "var(--green)";
+                        var remColor = over ? "var(--red)" : pct >= 85 ? "var(--amber)" : "var(--green)";
+                        <a asp-controller="Spending" asp-action="Index" asp-route-ym="@Model.MonthYm" asp-route-category="@CatLabel(cat)"
+                           class="dash-goal-row text-decoration-none" title="@actual.ToString("C0") spent of @goal.MonthlyLimit.ToString("C0") limit">
+                            <span class="cat-badge" style="background:@(CatColor(cat))22;color:@CatColor(cat);justify-self:start">@CatLabel(cat)</span>
+                            <span class="text-money fw-semibold" style="font-size:.85rem;color:var(--t1)">@actual.ToString("C0")</span>
+                            <div class="prog-track">
+                                <div class="prog-fill" style="width:@pct.ToString("F1")%;background:@barColor"></div>
+                            </div>
+                            <span class="text-money text-end fw-semibold" style="font-size:.8rem;color:@remColor;white-space:nowrap">
+                                @(over ? $"Over {(-rem):C0}" : $"{rem:C0} left")
+                            </span>
+                        </a>
+                    }
+                </div>
+
+                <div class="mt-auto pt-3 d-flex justify-content-between align-items-center flex-wrap gap-2" style="border-top:1px solid var(--border-sub);font-size:.8rem;color:var(--tm)">
+                    <span>
+                        @(goalsUnderCount == displayGoals.Count
+                            ? $"All {displayGoals.Count} budgeted categories under limit"
+                            : $"{goalsUnderCount} of {displayGoals.Count} categories under limit")
+                    </span>
+                    <span class="text-money fw-semibold" style="color:@(goalsRemaining >= 0 ? "var(--green)" : "var(--red)")">
+                        @(goalsRemaining >= 0 ? $"{goalsRemaining:C0} remaining" : $"{(-goalsRemaining):C0} over targets")
+                    </span>
+                </div>
             }
         </div>
     </div>
-}
 
-@* ── Category breakdown + Chart ──────────────── *@
-<div class="row g-3 mb-3">
-    <div class="col-md-7">
+    <div class="col-12 col-lg-6">
         <div class="card h-100">
-            <div class="section-title">Spending by Category</div>
+            <div class="d-flex justify-content-between align-items-center mb-2">
+                <div class="section-title mb-0">Spending by Category</div>
+                <span class="text-money" style="font-size:.8rem;color:var(--tm)">@spent.ToString("C0") total</span>
+            </div>
             @if (!spendCats.Any())
             {
-                <p class="text-muted" style="font-size:.875rem">
+                <p class="text-muted mb-0" style="font-size:.875rem">
                     No spending data yet.
-                    <a asp-controller="Import" asp-action="Index">Import a statement</a> or
+                    <a asp-controller="Import" asp-action="Index">Sync or import statements</a> or
                     <a asp-controller="Manual" asp-action="Index" asp-route-ym="@Model.MonthYm">add entries manually</a>.
                 </p>
             }
             else
             {
-                @foreach (var cat in spendCats)
-                {
-                    var pct = spent > 0 ? (double)(cat.Amount / spent * 100) : 0;
-                    <a asp-controller="Spending" asp-action="Index"
-                       asp-route-ym="@Model.MonthYm" asp-route-category="@CatLabel(cat.Category)"
-                       class="cat-row-link mb-3 p-2" title="View @CatLabel(cat.Category) transactions">
-                        <div class="d-flex justify-content-between align-items-center mb-1">
-                            <span class="cat-badge" style="background:@(CatColor(cat.Category))22;color:@CatColor(cat.Category)">
-                                @CatLabel(cat.Category)
-                            </span>
-                            <div class="d-flex align-items-center gap-2">
-                                <span style="font-size:.75rem;color:var(--tf)">@pct.ToString("F0")%</span>
-                                <span class="fw-semibold text-money" style="font-size:.9rem;color:var(--t1)">@cat.Amount.ToString("C0")</span>
-                                <svg width="12" height="12" viewBox="0 0 12 12" fill="none" style="color:var(--tf);flex-shrink:0"><path d="M2 6h8M7 3l3 3-3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                            </div>
+                <div class="row align-items-center g-3">
+                    <div class="col-12 col-sm-5">
+                        <div class="chart-wrap" style="max-height:210px">
+                            <canvas id="donutChart"></canvas>
                         </div>
-                        <div class="prog-track">
-                            <div class="prog-fill" style="width:@pct.ToString("F1")%;background:@CatColor(cat.Category)"></div>
-                        </div>
-                    </a>
-                }
+                    </div>
+                    <div class="col-12 col-sm-7">
+                        @foreach (var cat in spendCats.Take(7))
+                        {
+                            var pct = spent > 0 ? (double)(cat.Amount / spent * 100) : 0;
+                            <a asp-controller="Spending" asp-action="Index"
+                               asp-route-ym="@Model.MonthYm" asp-route-category="@CatLabel(cat.Category)"
+                               class="cat-row-link mb-2 p-2" title="View @CatLabel(cat.Category) transactions">
+                                <div class="d-flex justify-content-between align-items-center mb-1">
+                                    <span class="cat-badge" style="background:@(CatColor(cat.Category))22;color:@CatColor(cat.Category)">
+                                        @CatLabel(cat.Category)
+                                    </span>
+                                    <div class="d-flex align-items-center gap-2">
+                                        <span style="font-size:.75rem;color:var(--tf)">@pct.ToString("F0")%</span>
+                                        <span class="fw-semibold text-money" style="font-size:.875rem;color:var(--t1)">@cat.Amount.ToString("C0")</span>
+                                    </div>
+                                </div>
+                                <div class="prog-track">
+                                    <div class="prog-fill" style="width:@pct.ToString("F1")%;background:@CatColor(cat.Category)"></div>
+                                </div>
+                            </a>
+                        }
+                        @if (spendCats.Count > 7)
+                        {
+                            <a asp-controller="Spending" asp-action="Index" asp-route-ym="@Model.MonthYm"
+                               style="font-size:.75rem;color:var(--brand);padding-left:.5rem;text-decoration:none">
+                                +@(spendCats.Count - 7) more categories →
+                            </a>
+                        }
+                    </div>
+                </div>
             }
         </div>
     </div>
+</div>
 
-    @* Donut chart *@
-    <div class="col-md-5">
+@* ── Row 3: Recurring Subscriptions Review + Recent Months ── *@
+<div class="row g-3">
+    <div class="col-12 col-lg-6">
         <div class="card h-100">
-            <div class="section-title">Distribution</div>
-            @if (!spendCats.Any())
-            {
-                <div class="d-flex align-items-center justify-content-center h-75" style="min-height:160px">
-                    <p class="text-muted mb-0" style="font-size:.875rem">No data</p>
+            <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
+                <div>
+                    <div class="section-title mb-0">Recurring &amp; Subscriptions Review</div>
+                    @if (Model.RecurringCharges.Any())
+                    {
+                        <div style="font-size:.78rem;color:var(--tm)">
+                            @Model.RecurringCharges.Count recurring charge(s) ·
+                            <strong class="text-money" style="color:var(--t1)">@recurringTotalMo.ToString("C0")/mo</strong>
+                            (<span class="text-money">@recurringTotalYr.ToString("C0")/yr</span>)
+                        </div>
+                    }
                 </div>
+                <a asp-controller="Spending" asp-action="Index" asp-route-ym="@Model.MonthYm" asp-route-category="Subscriptions"
+                   class="btn btn-sm btn-outline-secondary">Review all →</a>
+            </div>
+
+            @if (!Model.RecurringCharges.Any())
+            {
+                <p class="mb-0 mt-2" style="font-size:.85rem;color:var(--tm)">
+                    No recurring subscriptions detected yet. As monthly statements and daily bank syncs build up, repeat charges and subscriptions surface here with their yearly cost so unneeded charges stand out.
+                </p>
             }
             else
             {
-                <div class="chart-wrap">
-                    <canvas id="donutChart"></canvas>
-                </div>
-            }
-        </div>
-    </div>
-</div>
-
-@* ── Budget Goals ─────────────────────────────── *@
-@{ var displayGoals = Model.BudgetGoals.Where(g => (ExpenseCategory)g.Category != ExpenseCategory.Income).ToList(); }
-<div class="card mb-3" id="budgetGoalsSection">
-    <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
-        <div class="section-title mb-0">Budget Goals</div>
-        <div class="d-flex gap-2">
-            <a class="btn btn-sm btn-outline-primary" asp-controller="Plan" asp-action="Index" asp-route-ym="@Model.MonthYm">Full Monthly Plan →</a>
-            <button class="btn btn-sm btn-outline-secondary" type="button" data-bs-toggle="collapse" data-bs-target="#addGoalForm">
-                + Set limit
-            </button>
-        </div>
-    </div>
-
-    <div class="collapse mb-3" id="addGoalForm">
-        <form method="post" asp-controller="BudgetGoal" asp-action="Upsert" class="d-flex gap-2 flex-wrap align-items-end">
-            @Html.AntiForgeryToken()
-            <input type="hidden" name="ym" value="@Model.MonthYm" />
-            <div>
-                <label class="form-label" style="font-size:.8125rem">Category</label>
-                <select name="category" class="form-select form-select-sm" style="min-width:140px">
-                    @foreach (var cat in spendCats)
+                <div class="mt-1">
+                    @foreach (var sub in Model.RecurringCharges)
                     {
-                        <option value="@((int)cat.Category)">@CatLabel(cat.Category)</option>
+                        var initials = sub.Name.Length >= 2 ? sub.Name[..2].ToUpperInvariant() : sub.Name.ToUpperInvariant();
+                        var priceHike = sub.PreviousAmount.HasValue && sub.MonthlyAmount - sub.PreviousAmount.Value >= 1m
+                            ? sub.MonthlyAmount - sub.PreviousAmount.Value
+                            : (decimal?)null;
+                        <a asp-controller="Spending" asp-action="Index" asp-route-q="@sub.SearchQuery"
+                           class="dash-sub-row" title="Inspect all charges from @sub.Name">
+                            <div class="sub-icon">@initials</div>
+                            <div style="min-width:0;flex:1">
+                                <div class="sub-name text-truncate">
+                                    @sub.Name
+                                    @if (priceHike.HasValue)
+                                    {
+                                        <span class="dash-hike-badge">+@priceHike.Value.ToString("C0")</span>
+                                    }
+                                </div>
+                                <div class="dash-sub-meta">
+                                    @(sub.IsExplicitSubscription ? "Subscription" : "Auto-detected recurring")
+                                    @if (sub.MonthsSeen >= 2)
+                                    {
+                                        <span> · @sub.MonthsSeen mo</span>
+                                    }
+                                </div>
+                            </div>
+                            <div class="text-end flex-shrink-0">
+                                <div class="sub-amt">@sub.MonthlyAmount.ToString("C2")<span style="font-size:.7rem;font-weight:500;color:var(--tm)">/mo</span></div>
+                                <div class="dash-sub-annual">@sub.AnnualCost.ToString("C0")/yr</div>
+                            </div>
+                        </a>
                     }
-                </select>
-            </div>
-            <div>
-                <label class="form-label" style="font-size:.8125rem">Monthly limit ($)</label>
-                <input type="number" name="limit" min="0" step="10" class="form-control form-control-sm" style="width:120px" placeholder="e.g. 500" />
-            </div>
-            <button type="submit" class="btn btn-sm btn-primary">Save</button>
-        </form>
-        <p style="font-size:.75rem;color:var(--tm)" class="mt-1 mb-0">Set limit to 0 to remove a goal.</p>
-    </div>
-
-    @if (!displayGoals.Any() && !spendCats.Any())
-    {
-        <p style="font-size:.875rem;color:var(--tm)">Import transactions first, then set spending limits per category.</p>
-    }
-    else if (!displayGoals.Any())
-    {
-        <p style="font-size:.875rem;color:var(--tm)">No goals set yet. Click "+ Set limit" to add your first monthly budget target.</p>
-    }
-    else
-    {
-        @foreach (var goal in displayGoals)
-        {
-            var cat      = (ExpenseCategory)goal.Category;
-            var catTotal = spendCats.FirstOrDefault(c => c.Category == cat);
-            var actual   = catTotal?.Amount ?? 0m;
-            var pct      = goal.MonthlyLimit > 0 ? Math.Min((double)(actual / goal.MonthlyLimit * 100), 100) : 0;
-            var over     = actual > goal.MonthlyLimit;
-            var barColor = pct < 70 ? "#10B981" : pct < 90 ? "#F59E0B" : "#EF4444";
-            <div class="mb-3">
-                <div class="d-flex justify-content-between align-items-center mb-1">
-                    <span class="cat-badge" style="background:@(CatColor(cat))22;color:@CatColor(cat)">@CatLabel(cat)</span>
-                    <div class="d-flex align-items-center gap-2">
-                        @if (over)
-                        {
-                            <span style="font-size:.75rem;color:#EF4444;font-weight:600">Over by @((actual - goal.MonthlyLimit).ToString("C0"))</span>
-                        }
-                        <span style="font-size:.8125rem;color:var(--tm)">@actual.ToString("C0") / @goal.MonthlyLimit.ToString("C0")</span>
-                    </div>
-                </div>
-                <div class="prog-track">
-                    <div class="prog-fill" style="width:@pct.ToString("F1")%;background:@barColor;transition:width .4s"></div>
-                </div>
-            </div>
-        }
-    }
-</div>
-
-@* ── 6-Month Trend Chart ───────────────────────── *@
-@if (Model.MonthlyTrend.Any(t => t.Spend > 0 || t.Income > 0))
-{
-    <div class="card mb-3">
-        <div class="section-title">6-Month Trend</div>
-        <div style="height:160px;position:relative">
-            <canvas id="trendChart"></canvas>
-        </div>
-    </div>
-}
-
-@* ── Subscriptions (Rocket Money style) ──────── *@
-@if (subs.Any())
-{
-    <div class="card mb-3">
-        <div class="d-flex justify-content-between align-items-center mb-3">
-            <div class="section-title mb-0">Subscriptions</div>
-            <div class="d-flex align-items-center gap-2">
-                <span class="text-money" style="font-size:.8rem;color:var(--tm)">@subs.Sum(s => s.Total).ToString("C2") / mo</span>
-                <a asp-controller="Spending" asp-action="Index" asp-route-ym="@Model.MonthYm"
-                   style="font-size:.75rem;color:var(--brand)">Manage →</a>
-            </div>
-        </div>
-        <div class="sub-grid">
-            @foreach (var sub in subs)
-            {
-                var initials = sub.Name.Length >= 2
-                    ? sub.Name.Substring(0, 2).ToUpper()
-                    : sub.Name.ToUpper();
-                <div class="sub-card">
-                    <div class="sub-icon">@initials</div>
-                    <div style="min-width:0">
-                        <div class="sub-name text-truncate">@sub.Name</div>
-                        <div class="sub-freq">Monthly</div>
-                    </div>
-                    <div class="sub-amt">@sub.Total.ToString("C2")</div>
                 </div>
             }
         </div>
     </div>
-}
 
-@* ── Recent months ────────────────────────────── *@
-<div class="card">
-    <div class="d-flex justify-content-between align-items-center mb-3">
-        <div class="section-title mb-0">Recent Months</div>
-        <a asp-controller="Import" asp-action="Index" asp-route-ym="@Model.MonthYm"
-           class="btn btn-sm btn-primary">+ Import Statement</a>
-    </div>
-    @{
-        var allMonths = new[] { Model.Current }.Concat(Model.Recent).ToList();
-        var maxSpend = allMonths.Max(m => m.TotalSpend);
-    }
-    @foreach (var m in allMonths)
-    {
-        var barPct = maxSpend > 0 ? (double)(m.TotalSpend / maxSpend * 100) : 0;
-        var isCurrent = m.MonthYm == Model.MonthYm;
-        <div class="mb-3">
-            <div class="d-flex justify-content-between align-items-center mb-1">
-                <a asp-controller="Dashboard" asp-action="Index" asp-route-ym="@m.MonthYm"
-                   class="text-decoration-none" style="font-size:.875rem;font-weight:@(isCurrent ? "600" : "500");color:@(isCurrent ? "var(--t1)" : "var(--tm)")">
-                    @m.MonthLabel @(isCurrent ? "← current" : "")
-                </a>
-                <span class="text-money" style="font-size:.875rem;font-weight:600;color:@(isCurrent ? "var(--t1)" : "var(--tm)")">
-                    @m.TotalSpend.ToString("C0")
-                </span>
+    <div class="col-12 col-lg-6">
+        <div class="card h-100">
+            <div class="d-flex justify-content-between align-items-center mb-3">
+                <div class="section-title mb-0">Recent Months</div>
+                <a asp-controller="Import" asp-action="Index" asp-route-ym="@Model.MonthYm"
+                   class="btn btn-sm btn-primary">+ Sync / Import</a>
             </div>
-            <div class="prog-track">
-                <div class="prog-fill @(isCurrent ? "" : "past")" style="width:@barPct.ToString("F1")%;background:@(isCurrent ? "var(--brand)" : "var(--tf)")"></div>
-            </div>
+            @{
+                var allMonths = new[] { Model.Current }.Concat(Model.Recent).ToList();
+                var maxSpend = allMonths.Max(m => m.TotalSpend);
+            }
+            @foreach (var m in allMonths)
+            {
+                var barPct = maxSpend > 0 ? (double)(m.TotalSpend / maxSpend * 100) : 0;
+                var isCurrent = m.MonthYm == Model.MonthYm;
+                <div class="mb-3">
+                    <div class="d-flex justify-content-between align-items-center mb-1">
+                        <a asp-controller="Dashboard" asp-action="Index" asp-route-ym="@m.MonthYm"
+                           class="text-decoration-none" style="font-size:.875rem;font-weight:@(isCurrent ? "600" : "500");color:@(isCurrent ? "var(--t1)" : "var(--tm)")">
+                            @m.MonthLabel @(isCurrent ? "← current" : "")
+                        </a>
+                        <span class="text-money" style="font-size:.875rem;font-weight:600;color:@(isCurrent ? "var(--t1)" : "var(--tm)")">
+                            @m.TotalSpend.ToString("C0")
+                        </span>
+                    </div>
+                    <div class="prog-track">
+                        <div class="prog-fill @(isCurrent ? "" : "past")" style="width:@barPct.ToString("F1")%;background:@(isCurrent ? "var(--brand)" : "var(--tf)")"></div>
+                    </div>
+                </div>
+            }
         </div>
-    }
+    </div>
 </div>
 
 @section Scripts {
-@if (spendCats.Any())
-{
+@{
+    var paceDays   = System.Text.Json.JsonSerializer.Serialize(Model.DailyPace.Select(p => p.Day.ToString()));
+    var paceActual = System.Text.Json.JsonSerializer.Serialize(Model.DailyPace.Select(p => p.ActualCumulative));
+    var paceIdeal  = System.Text.Json.JsonSerializer.Serialize(Model.DailyPace.Select(p => p.IdealPace));
+    var isUnderPace = !Model.PaceDelta.HasValue || Model.PaceDelta.Value >= 0;
+
     var chartLabels = System.Text.Json.JsonSerializer.Serialize(spendCats.Select(c => CatLabel(c.Category)));
     var chartData   = System.Text.Json.JsonSerializer.Serialize(spendCats.Select(c => c.Amount));
     var chartColors = System.Text.Json.JsonSerializer.Serialize(spendCats.Select(c => CatColor(c.Category)));
-    <script>
-    (function(){
+
+    var trendLabels = System.Text.Json.JsonSerializer.Serialize(Model.MonthlyTrend.Select(t => t.Month.ToString("MMM yy")));
+    var trendSpend  = System.Text.Json.JsonSerializer.Serialize(Model.MonthlyTrend.Select(t => t.Spend));
+    var trendIncome = System.Text.Json.JsonSerializer.Serialize(Model.MonthlyTrend.Select(t => t.Income));
+}
+<script>
+(function(){
+    var charts = {};
+    function cssVar(name) {
+        return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    }
+
+    // 1. Safe to Spend Pace chart
+    var paceEl = document.getElementById('paceChart');
+    if (paceEl) {
+        var under = @(isUnderPace ? "true" : "false");
+        var lineColor = under ? '#10B981' : '#EF4444';
+        var fillColor = under ? 'rgba(16,185,129,0.12)' : 'rgba(239,68,68,0.12)';
+        charts.pace = new Chart(paceEl, {
+            type: 'line',
+            data: {
+                labels: @Html.Raw(paceDays),
+                datasets: [
+                    {
+                        label: 'Ideal pace',
+                        data: @Html.Raw(paceIdeal),
+                        borderColor: '#94A3B8',
+                        borderDash: [4, 4],
+                        borderWidth: 1.5,
+                        pointRadius: 0,
+                        fill: false
+                    },
+                    {
+                        label: 'Actual spend',
+                        data: @Html.Raw(paceActual),
+                        borderColor: lineColor,
+                        backgroundColor: fillColor,
+                        borderWidth: 2.5,
+                        pointRadius: 0,
+                        pointHoverRadius: 4,
+                        tension: 0.2,
+                        fill: true
+                    }
+                ]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                interaction: { mode: 'index', intersect: false },
+                plugins: {
+                    legend: { display: false },
+                    tooltip: {
+                        callbacks: {
+                            title: function(items) { return 'Day ' + items[0].label; },
+                            label: function(ctx) {
+                                if (ctx.parsed.y === null) return null;
+                                return ' ' + ctx.dataset.label + ': $' + Math.round(ctx.parsed.y).toLocaleString();
+                            }
+                        }
+                    }
+                },
+                scales: {
+                    x: {
+                        grid: { display: false },
+                        ticks: { maxTicksLimit: 6, font: { size: 10 }, color: cssVar('--tf') }
+                    },
+                    y: {
+                        beginAtZero: true,
+                        grid: { color: cssVar('--border-sub') },
+                        ticks: {
+                            maxTicksLimit: 4,
+                            font: { size: 10 },
+                            color: cssVar('--tf'),
+                            callback: function(v) { return '$' + v.toLocaleString(); }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // 2. Distribution donut chart
+    var donutEl = document.getElementById('donutChart');
+    if (donutEl) {
         var labels = @Html.Raw(chartLabels);
-        var data   = @Html.Raw(chartData);
-        var colors = @Html.Raw(chartColors);
-        var ym     = '@Model.MonthYm';
+        var ym = '@Model.MonthYm';
         var spendingBase = '@Url.Action("Index", "Spending")';
-        var theme  = document.documentElement.getAttribute('data-bs-theme') || 'light';
-        var isDark = theme === 'dark';
+        var isDark = (document.documentElement.getAttribute('data-bs-theme') || 'light') === 'dark';
 
-        var ctx = document.getElementById('donutChart');
-        if (!ctx) return;
-
-        var chart = new Chart(ctx, {
+        charts.donut = new Chart(donutEl, {
             type: 'doughnut',
             data: {
                 labels: labels,
                 datasets: [{
-                    data: data,
-                    backgroundColor: colors,
+                    data: @Html.Raw(chartData),
+                    backgroundColor: @Html.Raw(chartColors),
                     borderWidth: 2,
                     borderColor: isDark ? '#161928' : '#ffffff',
                     hoverBorderColor: isDark ? '#161928' : '#ffffff'
@@ -545,14 +702,13 @@ else if (income == 0 && !Model.Current.Transactions.Any() && !Model.Current.Manu
             },
             options: {
                 cutout: '68%',
-                animation: { animateScale: true, duration: 600 },
+                animation: { animateScale: true, duration: 500 },
                 plugins: {
                     legend: { display: false },
                     tooltip: {
                         callbacks: {
                             label: function(ctx) {
-                                var val = ctx.parsed;
-                                return ' $' + val.toFixed(0).replace(/\B(?=(\d{3})+(?!\d))/g, ',') + ' — click to view';
+                                return ' $' + ctx.parsed.toFixed(0).replace(/\B(?=(\d{3})+(?!\d))/g, ',') + ' — click to view';
                             }
                         }
                     }
@@ -564,131 +720,141 @@ else if (income == 0 && !Model.Current.Transactions.Any() && !Model.Current.Manu
                 }
             }
         });
+        donutEl.style.cursor = 'pointer';
+    }
 
-        ctx.style.cursor = 'pointer';
-
-        window.updateChartTheme = function(newTheme) {
-            var dark = newTheme === 'dark';
-            chart.data.datasets[0].borderColor = dark ? '#161928' : '#ffffff';
-            chart.update('none');
-        };
-    })();
-    </script>
-}
-@{
-    var trendLabels = System.Text.Json.JsonSerializer.Serialize(Model.MonthlyTrend.Select(t => t.Month.ToString("MMM yy")));
-    var trendSpend  = System.Text.Json.JsonSerializer.Serialize(Model.MonthlyTrend.Select(t => t.Spend));
-    var trendIncome = System.Text.Json.JsonSerializer.Serialize(Model.MonthlyTrend.Select(t => t.Income));
-}
-@if (Model.MonthlyTrend.Any(t => t.Spend > 0 || t.Income > 0))
-{
-    <script>
-    (function(){
-        var ctx = document.getElementById('trendChart');
-        if (!ctx) return;
-        new Chart(ctx, {
+    // 3. 6-Month Trend bar chart
+    var trendEl = document.getElementById('trendChart');
+    if (trendEl) {
+        charts.trend = new Chart(trendEl, {
             type: 'bar',
             data: {
                 labels: @Html.Raw(trendLabels),
                 datasets: [
-                    { label: 'Spent',  data: @Html.Raw(trendSpend),  backgroundColor: '#EF444488', borderColor: '#EF4444', borderWidth: 1 },
-                    { label: 'Income', data: @Html.Raw(trendIncome), backgroundColor: '#10B98188', borderColor: '#10B981', borderWidth: 1 }
+                    { label: 'Spent',  data: @Html.Raw(trendSpend),  backgroundColor: '#EF444488', borderColor: '#EF4444', borderWidth: 1, borderRadius: 3 },
+                    { label: 'Income', data: @Html.Raw(trendIncome), backgroundColor: '#10B98188', borderColor: '#10B981', borderWidth: 1, borderRadius: 3 }
                 ]
             },
             options: {
-                responsive: true, maintainAspectRatio: false,
-                plugins: { legend: { labels: { font: { size: 11 }, color: getComputedStyle(document.documentElement).getPropertyValue('--tm').trim() } } },
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: {
+                    legend: { labels: { font: { size: 11 }, color: cssVar('--tm') } }
+                },
                 scales: {
-                    y: { beginAtZero: true, ticks: { font: { size: 10 }, callback: function(v){ return '$' + v.toLocaleString(); } } },
-                    x: { ticks: { font: { size: 10 } } }
+                    y: {
+                        beginAtZero: true,
+                        grid: { color: cssVar('--border-sub') },
+                        ticks: { font: { size: 10 }, color: cssVar('--tf'), callback: function(v){ return '$' + v.toLocaleString(); } }
+                    },
+                    x: {
+                        grid: { display: false },
+                        ticks: { font: { size: 10 }, color: cssVar('--tf') }
+                    }
                 }
             }
         });
-    })();
-    </script>
-}
-    <script>
-    (function () {
-        var shareBtn   = document.getElementById('shareReportBtn');
-        var modal      = new bootstrap.Modal(document.getElementById('shareModal'));
-        var linkInput  = document.getElementById('shareLinkInput');
-        var linkRow    = document.getElementById('shareLinkRow');
-        var loading    = document.getElementById('shareLoading');
-        var copyBtn    = document.getElementById('copyLinkBtn');
-        var copyOk     = document.getElementById('copySuccess');
-        var usersLoad  = document.getElementById('usersLoading');
-        var usersList  = document.getElementById('usersList');
-        var monthLabel = document.getElementById('shareMonthLabel');
-        var generated  = false;
-        var usersLoaded= false;
+    }
 
-        if (!shareBtn) return;
+    window.updateChartTheme = function(newTheme) {
+        var dark = newTheme === 'dark';
+        if (charts.donut) {
+            charts.donut.data.datasets[0].borderColor = dark ? '#161928' : '#ffffff';
+            charts.donut.update('none');
+        }
+        if (charts.pace) {
+            charts.pace.options.scales.y.grid.color = cssVar('--border-sub');
+            charts.pace.update('none');
+        }
+        if (charts.trend) {
+            charts.trend.options.scales.y.grid.color = cssVar('--border-sub');
+            charts.trend.options.plugins.legend.labels.color = cssVar('--tm');
+            charts.trend.update('none');
+        }
+    };
+})();
+</script>
+<script>
+(function () {
+    var shareBtn   = document.getElementById('shareReportBtn');
+    var modalEl    = document.getElementById('shareModal');
+    if (!shareBtn || !modalEl) return;
+    var modal      = new bootstrap.Modal(modalEl);
+    var linkInput  = document.getElementById('shareLinkInput');
+    var linkRow    = document.getElementById('shareLinkRow');
+    var loading    = document.getElementById('shareLoading');
+    var copyBtn    = document.getElementById('copyLinkBtn');
+    var copyOk     = document.getElementById('copySuccess');
+    var usersLoad  = document.getElementById('usersLoading');
+    var usersList  = document.getElementById('usersList');
+    var monthLabel = document.getElementById('shareMonthLabel');
+    var generated  = false;
+    var usersLoaded= false;
 
-        shareBtn.addEventListener('click', function () {
-            var ym    = shareBtn.dataset.ym;
-            var label = shareBtn.dataset.label;
-            monthLabel.textContent = label;
-            modal.show();
+    shareBtn.addEventListener('click', function () {
+        var ym    = shareBtn.dataset.ym;
+        var label = shareBtn.dataset.label;
+        monthLabel.textContent = label;
+        modal.show();
 
-            if (!generated) {
-                generated = true;
-                var csrf = document.querySelector('input[name="__RequestVerificationToken"]')?.value || '';
-                fetch('/Report/Share?ym=' + encodeURIComponent(ym), {
-                    method: 'POST',
-                    headers: { 'RequestVerificationToken': csrf, 'X-CSRF-TOKEN': csrf }
-                })
-                .then(function(r) { return r.json(); })
-                .then(function(d) {
-                    linkInput.value = d.url;
-                    loading.style.display = 'none';
-                    linkRow.style.removeProperty('display');
-                })
-                .catch(function() {
-                    loading.textContent = 'Could not generate link.';
-                });
-            }
-        });
-
-        copyBtn.addEventListener('click', function () {
-            navigator.clipboard.writeText(linkInput.value).then(function () {
-                copyOk.style.display = '';
-                setTimeout(function () { copyOk.style.display = 'none'; }, 2500);
+        if (!generated) {
+            generated = true;
+            var csrf = document.querySelector('input[name="__RequestVerificationToken"]')?.value || '';
+            fetch('/Report/Share?ym=' + encodeURIComponent(ym), {
+                method: 'POST',
+                headers: { 'RequestVerificationToken': csrf, 'X-CSRF-TOKEN': csrf }
+            })
+            .then(function(r) { return r.json(); })
+            .then(function(d) {
+                linkInput.value = d.url;
+                loading.style.display = 'none';
+                linkRow.style.removeProperty('display');
+            })
+            .catch(function() {
+                loading.textContent = 'Could not generate link.';
             });
-        });
+        }
+    });
 
-        document.getElementById('tab-users').addEventListener('click', function () {
-            if (usersLoaded) return;
-            usersLoaded = true;
-            fetch('/Report/InternalUsers')
-                .then(function(r) { return r.json(); })
-                .then(function(users) {
-                    usersLoad.style.display = 'none';
-                    if (!users.length) {
-                        usersList.innerHTML = '<p style="font-size:.8125rem;color:var(--tm)">No other approved users in the app.</p>';
-                    } else {
-                        var html = '<div class="list-group list-group-flush">';
-                        users.forEach(function(u) {
-                            html += '<div class="list-group-item d-flex justify-content-between align-items-center px-0" style="background:transparent;border-color:var(--border)">' +
-                                '<div><div style="font-size:.875rem;font-weight:500">' + u.displayName + '</div>' +
-                                '<div style="font-size:.75rem;color:var(--tm)">' + u.email + '</div></div>' +
-                                '<button class="btn btn-sm btn-outline-secondary copy-user-link" data-name="' + u.displayName + '">Copy link</button>' +
-                                '</div>';
-                        });
-                        html += '</div>';
-                        usersList.innerHTML = html;
-                    }
-                    usersList.style.display = '';
-                    usersList.querySelectorAll('.copy-user-link').forEach(function(btn) {
-                        btn.addEventListener('click', function() {
-                            navigator.clipboard.writeText(linkInput.value).then(function() {
-                                btn.textContent = 'Copied!';
-                                setTimeout(function() { btn.textContent = 'Copy link'; }, 2000);
-                            });
+    copyBtn.addEventListener('click', function () {
+        navigator.clipboard.writeText(linkInput.value).then(function () {
+            copyOk.style.display = '';
+            setTimeout(function () { copyOk.style.display = 'none'; }, 2500);
+        });
+    });
+
+    document.getElementById('tab-users').addEventListener('click', function () {
+        if (usersLoaded) return;
+        usersLoaded = true;
+        fetch('/Report/InternalUsers')
+            .then(function(r) { return r.json(); })
+            .then(function(users) {
+                usersLoad.style.display = 'none';
+                if (!users.length) {
+                    usersList.innerHTML = '<p style="font-size:.8125rem;color:var(--tm)">No other approved users in the app.</p>';
+                } else {
+                    var html = '<div class="list-group list-group-flush">';
+                    users.forEach(function(u) {
+                        html += '<div class="list-group-item d-flex justify-content-between align-items-center px-0" style="background:transparent;border-color:var(--border)">' +
+                            '<div><div style="font-size:.875rem;font-weight:500">' + u.displayName + '</div>' +
+                            '<div style="font-size:.75rem;color:var(--tm)">' + u.email + '</div></div>' +
+                            '<button class="btn btn-sm btn-outline-secondary copy-user-link" data-name="' + u.displayName + '">Copy link</button>' +
+                            '</div>';
+                    });
+                    html += '</div>';
+                    usersList.innerHTML = html;
+                }
+                usersList.style.display = '';
+                usersList.querySelectorAll('.copy-user-link').forEach(function(btn) {
+                    btn.addEventListener('click', function() {
+                        navigator.clipboard.writeText(linkInput.value).then(function() {
+                            btn.textContent = 'Copied!';
+                            setTimeout(function() { btn.textContent = 'Copy link'; }, 2000);
                         });
                     });
                 });
-        });
-    })();
-    </script>
-}
+            });
+    });
+})();
+</script>
 }
