@@ -602,9 +602,9 @@ public sealed class BudgetEtlService(
             results.Add(new CsvImportResult(fileName, source, inserted, skipped, null));
             total += inserted;
         }
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
         if (total > 0)
             await AutoMatchBillsAsync(userId, new StringBuilder(), ct).ConfigureAwait(false);
-        await db.SaveChangesAsync(ct).ConfigureAwait(false);
         return results;
     }
 
@@ -615,9 +615,9 @@ public sealed class BudgetEtlService(
         var pendingContentKeys = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var (inserted, skipped) = await PersistLinesAsync(
             lines, StatementSource.BofATextExport, "txt_import", userId, pendingHashes, pendingContentKeys, ct).ConfigureAwait(false);
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
         if (inserted > 0)
             await AutoMatchBillsAsync(userId, new StringBuilder(), ct).ConfigureAwait(false);
-        await db.SaveChangesAsync(ct).ConfigureAwait(false);
         return (inserted, skipped);
     }
 
@@ -627,9 +627,9 @@ public sealed class BudgetEtlService(
         var pendingContentKeys = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var (inserted, skipped) = await PersistLinesAsync(
             lines, StatementSource.OcrScreenshot, "screenshot_import", userId, pendingHashes, pendingContentKeys, ct).ConfigureAwait(false);
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
         if (inserted > 0)
             await AutoMatchBillsAsync(userId, new StringBuilder(), ct).ConfigureAwait(false);
-        await db.SaveChangesAsync(ct).ConfigureAwait(false);
         return (inserted, skipped);
     }
 
@@ -794,10 +794,10 @@ public sealed class BudgetEtlService(
             }
         }
 
-        if (inserted > 0)
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+        if (inserted > 0 || updated > 0)
             await AutoMatchBillsAsync(userId, new StringBuilder(), ct).ConfigureAwait(false);
 
-        await db.SaveChangesAsync(ct).ConfigureAwait(false);
         return new PlaidSyncBatchResult(inserted, updated, removed, skipped);
     }
 
@@ -853,44 +853,112 @@ public sealed class BudgetEtlService(
         return null;
     }
 
-    private async Task AutoMatchBillsAsync(string userId, StringBuilder log, CancellationToken ct)
+    private static readonly HashSet<string> BillStopWords = new(StringComparer.OrdinalIgnoreCase)
     {
+        "bill", "bills", "payment", "payments", "monthly", "auto", "autopay", "the", "and", "for", "loan", "card", "account"
+    };
+
+    /// <summary>
+    /// Automatically marks active household bills as paid for the current month when a matching posted transaction
+    /// exists (from Plaid daily sync, CSV, or PDF imports) and deducts any linked debt balance.
+    /// </summary>
+    public async Task<int> AutoMatchBillsAsync(string userId, StringBuilder? log = null, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(userId)) return 0;
+
         var today = DateOnly.FromDateTime(DateTime.Today);
         var monthKey = new DateOnly(today.Year, today.Month, 1);
 
+        // Include all members in the same household so synced transactions match shared bills
+        var user = await db.BudgetUsers.AsNoTracking().FirstOrDefaultAsync(u => u.Id == userId, ct).ConfigureAwait(false);
+        var hid = user?.HouseholdId ?? userId;
+        var householdIds = await db.BudgetUsers.AsNoTracking()
+            .Where(u => u.HouseholdId == hid || (u.HouseholdId == null && u.Id == hid))
+            .Select(u => u.Id)
+            .ToListAsync(ct).ConfigureAwait(false);
+        if (!householdIds.Contains(userId)) householdIds.Add(userId);
+
         var bills = await db.BillAlerts
-            .Where(b => b.UserId == userId && b.IsActive)
+            .Where(b => householdIds.Contains(b.UserId) && b.IsActive)
+            .Include(b => b.LinkedDebt)
             .Include(b => b.Payments.Where(p => p.Month == monthKey))
             .ToListAsync(ct).ConfigureAwait(false);
 
-        if (bills.Count == 0) return;
+        if (bills.Count == 0) return 0;
 
         var recentTxs = await db.ParsedTransactions
-            .Where(t => t.UserId == userId && t.PostedDate >= monthKey && t.PostedDate < monthKey.AddMonths(1))
+            .Where(t => householdIds.Contains(t.UserId) &&
+                        !t.IsSplit &&
+                        t.Amount > 0 &&
+                        t.Category != ExpenseCategory.Income &&
+                        t.PostedDate >= monthKey &&
+                        t.PostedDate < monthKey.AddMonths(1))
+            .OrderByDescending(t => t.PostedDate)
             .ToListAsync(ct).ConfigureAwait(false);
+
+        if (recentTxs.Count == 0) return 0;
+
+        static string Compact(string s) => Regex.Replace(s.ToLowerInvariant(), @"[^a-z0-9]", "");
+        static List<string> SignificantWords(string? s) =>
+            string.IsNullOrWhiteSpace(s)
+                ? []
+                : Regex.Split(s.ToLowerInvariant(), @"[^a-z0-9]+")
+                    .Where(w => w.Length >= 3 && !BillStopWords.Contains(w))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+        var matchedCount = 0;
 
         foreach (var bill in bills)
         {
             if (bill.Payments.Any(p => p.Month == monthKey)) continue;
 
-            var billNorm = bill.Name.ToLowerInvariant().Replace(" ", "");
+            var billCompact = Compact(bill.Name);
+            var debtCompact = bill.LinkedDebt is not null ? Compact(bill.LinkedDebt.CreditorName) : "";
+            var billWords = SignificantWords(bill.Name)
+                .Concat(SignificantWords(bill.LinkedDebt?.CreditorName))
+                .Concat(SignificantWords(bill.Notes))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
             var matched = recentTxs.FirstOrDefault(t =>
             {
-                var desc = (t.Alias ?? t.Description).ToLowerInvariant().Replace(" ", "");
-                return desc.Contains(billNorm) || billNorm.Contains(desc[..Math.Min(desc.Length, 8)]);
+                var hayRaw = $"{t.Alias ?? ""} {t.Description}".ToLowerInvariant();
+                var hayCompact = Compact(hayRaw);
+                if (string.IsNullOrEmpty(hayCompact)) return false;
+
+                var nameMatch =
+                    (billCompact.Length >= 4 && hayCompact.Contains(billCompact, StringComparison.Ordinal)) ||
+                    (debtCompact.Length >= 4 && hayCompact.Contains(debtCompact, StringComparison.Ordinal)) ||
+                    billWords.Any(w => hayRaw.Contains(w, StringComparison.Ordinal));
+
+                if (!nameMatch) return false;
+
+                // If the bill has a fixed amount, sanity-check it's not wildly off (allows utility fluctuations ±40% or ±$25)
+                if (bill.Amount.HasValue && bill.Amount.Value > 0m)
+                {
+                    var diff = Math.Abs(t.Amount - bill.Amount.Value);
+                    var tol = Math.Max(25m, bill.Amount.Value * 0.40m);
+                    if (diff > tol) return false;
+                }
+
+                return true;
             });
 
             if (matched is null) continue;
 
-            var amount = bill.Amount ?? matched.Amount;
+            var amount = matched.Amount > 0 ? matched.Amount : (bill.Amount ?? 0m);
             var deductedDebt = false;
 
             if (bill.LinkedDebtId.HasValue && amount > 0)
             {
-                var debt = await db.Debts.FindAsync(new object[] { bill.LinkedDebtId.Value }, ct).ConfigureAwait(false);
-                if (debt is not null && debt.UserId == userId)
+                var debt = bill.LinkedDebt
+                    ?? await db.Debts.FindAsync(new object[] { bill.LinkedDebtId.Value }, ct).ConfigureAwait(false);
+                if (debt is not null && householdIds.Contains(debt.UserId))
                 {
                     debt.Balance = Math.Max(0, debt.Balance - amount);
+                    if (debt.Balance == 0m)
+                        debt.IsActive = false;
                     debt.UpdatedUtc = DateTime.UtcNow;
                     deductedDebt = true;
                 }
@@ -901,13 +969,19 @@ public sealed class BudgetEtlService(
                 BillAlertId         = bill.Id,
                 Month               = monthKey,
                 Amount              = amount,
-                AcknowledgedByName  = "Auto-matched from statement",
+                AcknowledgedByName  = "Auto-matched from bank sync",
                 DebtDeducted        = deductedDebt,
                 LinkedTransactionId = matched.Id,
             });
+            matchedCount++;
 
-            log.AppendLine($"Auto-matched bill \"{bill.Name}\" to transaction \"{matched.Description}\" (${amount:F2})");
+            log?.AppendLine($"Auto-matched bill \"{bill.Name}\" to transaction \"{matched.Alias ?? matched.Description}\" (${amount:F2})");
         }
+
+        if (matchedCount > 0)
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+
+        return matchedCount;
     }
 
     // Strips BofA TXT reference numbers (e.g. " #000331462") and ACH trailing codes,

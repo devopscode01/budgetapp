@@ -13,6 +13,7 @@ public sealed record AiClassifyResult(bool Success, int MerchantsClassified, int
 public sealed class AiClassificationService(
     BudgetDbContext db,
     ExpenseClassifier classifier,
+    BudgetEtlService etl,
     LlmService llm,
     IHttpClientFactory httpFactory,
     IOptions<ChatOptions> chatOptions,
@@ -105,6 +106,8 @@ public sealed class AiClassificationService(
 
         if (updated > 0)
             await db.SaveChangesAsync(ct).ConfigureAwait(false);
+
+        await etl.AutoMatchBillsAsync(userId, null, ct).ConfigureAwait(false);
 
         return new RuleApplyResult(updated, aliased);
     }

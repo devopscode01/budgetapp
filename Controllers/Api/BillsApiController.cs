@@ -35,6 +35,7 @@ public sealed class BillsApiController(
     BudgetDbContext db,
     CurrentUserService currentUser,
     SpendingService spending,
+    BudgetEtlService etl,
     LlmService llm,
     ILogger<BillsApiController> logger) : ControllerBase
 {
@@ -45,6 +46,9 @@ public sealed class BillsApiController(
     {
         var (hids, ok) = await VerifyAsync(ct);
         if (!ok) return Forbid();
+
+        // Catch any newly synced Plaid/CSV/PDF transactions that match unpaid bills this month
+        await etl.AutoMatchBillsAsync(currentUser.UserId, null, ct).ConfigureAwait(false);
 
         var today = DateOnly.FromDateTime(DateTime.Today);
         var monthStart = new DateOnly(today.Year, today.Month, 1);
