@@ -25,7 +25,7 @@ public sealed class ChatController(BudgetDbContext db, CurrentUserService curren
         if (!currentUser.IsApproved) return Forbid();
         if (string.IsNullOrWhiteSpace(req.Question)) return BadRequest(new { error = "Type a question." });
         var hids = await currentUser.GetHouseholdUserIdsAsync(db, ct).ConfigureAwait(false);
-        var id = jobs.Start(currentUser.UserId, hids, req.History ?? [], req.Question.Trim());
+        var id = jobs.Start(currentUser.UserId, currentUser.DisplayName, hids, req.History ?? [], req.Question.Trim());
         return Json(new { id });
     }
 

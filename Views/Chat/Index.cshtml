@@ -5,9 +5,9 @@
 
 <div class="d-flex align-items-center justify-content-between mb-4 flex-wrap gap-2">
     <div>
-        <h4 class="fw-bold mb-0" style="letter-spacing:-.02em">Ask about your money</h4>
+        <h4 class="fw-bold mb-0" style="letter-spacing:-.02em">Budget Assistant</h4>
         <p class="mb-0" style="font-size:.8125rem;color:var(--tm)">
-            Answers come from your imported transactions. The app does the math; the AI model on your server only words it.
+            Ask about spending, add or pay bills, link transactions to bills, log expenses, update debts, set budget limits, or add merchant rules.
         </p>
     </div>
 </div>
@@ -23,18 +23,20 @@ else
         <div class="chat-empty" id="chatEmpty">
             <p class="mb-2" style="color:var(--tm)">Try:</p>
             <div class="d-flex flex-wrap gap-2">
-                <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">How much did we spend last month?</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">Add a Toyota bill</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">Show my bills for this month</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">Add a $45 grocery transaction today</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">Set a $500 monthly budget for Groceries</button>
                 <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">What were our biggest categories in the last 3 months?</button>
-                <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">How much have we spent on Amazon this year?</button>
-                <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">Is our dining spending going up?</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">Create a rule: metro → Phone Bill (MetroPCS) in Utilities</button>
             </div>
         </div>
     </div>
     <form id="chatForm" class="chat-form">
         @Html.AntiForgeryToken()
         <input id="chatInput" class="form-control" type="text" maxlength="1000" autocomplete="off"
-               placeholder="Ask a question about your spending…" aria-label="Your question" />
-        <button id="chatSend" class="btn btn-primary" type="submit">Ask</button>
+               placeholder="Ask a question or give a command (e.g. 'Add Toyota bill', 'Mark water bill paid')…" aria-label="Your message" />
+        <button id="chatSend" class="btn btn-primary" type="submit">Send</button>
     </form>
     <p class="mb-0 mt-2" style="font-size:.75rem;color:var(--tf)">Answers can take up to a minute or two: the model runs on your own server.</p>
 </div>
@@ -87,11 +89,11 @@ else
         });
     }
 
-    function busy(on) { input.disabled = on; send.disabled = on; send.textContent = on ? 'Working…' : 'Ask'; }
+    function busy(on) { input.disabled = on; send.disabled = on; send.textContent = on ? 'Working…' : 'Send'; }
 
     async function ask(question) {
         bubble('chat-user', question);
-        const pending = bubble('chat-bot chat-thinking', 'Looking at your numbers…');
+        const pending = bubble('chat-bot chat-thinking', 'Working on it…');
         busy(true);
         try {
             const start = await fetch('/Chat/Ask', {
@@ -115,7 +117,7 @@ else
             if (result.lookups && result.lookups.length) {
                 const note = document.createElement('div');
                 note.className = 'chat-lookups';
-                note.textContent = 'Looked up: ' + result.lookups.join(' · ');
+                note.textContent = 'Actions: ' + result.lookups.join(' · ');
                 pending.appendChild(note);
             }
             history.push({ role: 'user', content: question }, { role: 'assistant', content: result.answer || '' });

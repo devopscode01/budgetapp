@@ -640,7 +640,7 @@ public sealed class BudgetApiController(
         var (hids, ok) = await VerifyAsync(ct);
         if (!ok) return Forbid();
         if (string.IsNullOrWhiteSpace(req.Question)) return BadRequest(new { error = "Type a question." });
-        return Ok(new { id = jobs.Start(currentUser.UserId, hids, req.History ?? [], req.Question.Trim()) });
+        return Ok(new { id = jobs.Start(currentUser.UserId, currentUser.DisplayName, hids, req.History ?? [], req.Question.Trim()) });
     }
 
     [HttpGet("chat/{id}")]

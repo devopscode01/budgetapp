@@ -24,23 +24,31 @@ public sealed record ChatTurn(string Role, string Content);
 public sealed record ChatAnswer(string Answer, IReadOnlyList<string> Lookups);
 
 /// <summary>
-/// "Ask about your money" chat. The model never does the math: it calls tools that run the real queries and
-/// return totals, averages and lists computed here, then words the answer.
+/// Full budget assistant chat. Reads and modifies real data through server-side tools:
+/// spending analytics, bills (add/update/delete/mark paid/link transaction), transactions (add/edit/delete),
+/// debts (add/log payment/mark paid/reopen/delete), monthly budget goals, and merchant rules.
 /// </summary>
 public sealed class ChatService(
     BudgetDbContext db,
+    AiClassificationService aiClassify,
+    BudgetEtlService etl,
     IHttpClientFactory httpFactory,
     IOptions<ChatOptions> options,
     ILogger<ChatService> logger)
 {
-    private const int MaxToolRounds = 5;
+    private const int MaxToolRounds = 8;
     private static readonly SemaphoreSlim OneAtATime = new(1, 1);   // a CPU-only Ollama can only do one well
     private readonly ChatOptions _opt = options.Value;
 
     public bool IsConfigured => !string.IsNullOrWhiteSpace(_opt.OllamaUrl);
 
     public async Task<ChatAnswer> AskAsync(
-        string userId, IReadOnlyList<string> householdIds, IReadOnlyList<ChatTurn> history, string question, CancellationToken ct)
+        string userId,
+        string displayName,
+        IReadOnlyList<string> householdIds,
+        IReadOnlyList<ChatTurn> history,
+        string question,
+        CancellationToken ct)
     {
         if (!IsConfigured) return new ChatAnswer("The chat isn't set up on this server yet (no Ollama address configured).", []);
 
@@ -49,12 +57,12 @@ public sealed class ChatService(
         var token = timeout.Token;
 
         if (!await OneAtATime.WaitAsync(TimeSpan.FromSeconds(_opt.TimeoutSeconds / 2), token).ConfigureAwait(false))
-            return new ChatAnswer("The assistant is busy with another question. Try again in a minute.", []);
+            return new ChatAnswer("The assistant is busy with another request. Try again in a minute.", []);
         try
         {
-            var tools = new ChatTools(db, householdIds);
+            var tools = new ChatTools(db, aiClassify, etl, userId, displayName, householdIds);
             var messages = new JsonArray { Msg("system", await SystemPromptAsync(tools, token).ConfigureAwait(false)) };
-            foreach (var turn in history.TakeLast(8))
+            foreach (var turn in history.TakeLast(10))
                 if (turn.Role is "user" or "assistant" && !string.IsNullOrWhiteSpace(turn.Content))
                     messages.Add(Msg(turn.Role, Clip(turn.Content, 2000)));
             messages.Add(Msg("user", Clip(question, 1000)));
@@ -84,11 +92,11 @@ public sealed class ChatService(
                     messages.Add(new JsonObject { ["role"] = "tool", ["tool_name"] = name, ["content"] = result });
                 }
             }
-            return new ChatAnswer("I couldn't finish working that out. Try asking a narrower question.", lookups);
+            return new ChatAnswer("I couldn't finish working that out. Try asking a narrower request.", lookups);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            return new ChatAnswer("That took too long for the server's model. Try a shorter or narrower question.", []);
+            return new ChatAnswer("That took too long for the server's model. Try a shorter request.", []);
         }
         catch (HttpRequestException ex)
         {
@@ -107,18 +115,24 @@ public sealed class ChatService(
         var today = DateOnly.FromDateTime(DateTime.Today);
         return $"""
             You are the assistant inside a personal budget app. Today is {today:yyyy-MM-dd}.
-            The household has imported transactions from {first ?? "(none yet)"} to {last ?? "(none yet)"}.
+            The household has transactions from {first ?? "(none yet)"} to {last ?? "(none yet)"}.
+
+            You can BOTH answer questions AND take actions on bills, transactions, debts, budget goals, and merchant rules using your tools.
 
             Rules:
-            - Get every number from the tools. Never estimate, add up, average or compare numbers yourself:
-              the tools return totals, averages, differences and counts already computed. Quote them exactly, in dollars.
-            - If the tools return no data for what was asked, say so plainly. Don't guess.
-            - "Spending" excludes income and transfers between the household's own accounts (card payments,
-              moves to savings). Refunds are already netted out.
-            - For overviews, "biggest" or "where does the money go" questions, call spending_summary first: it lists
-              every category's total. Only use category names that spending_summary or list_categories returned.
-            - Month arguments use YYYY-MM. "Last month" means the calendar month before today's.
-            - Answer in a few short sentences or a short list. No advice unless asked.
+            - Always read real numbers and IDs from tools. Never guess balances, totals, or IDs. Quote tool amounts in dollars.
+            - "Spending" excludes income and transfers between the household's own accounts (card payments, moves to savings). Refunds are already netted out.
+            - Month arguments use YYYY-MM. Date arguments use YYYY-MM-DD (default to {today:yyyy-MM-dd} when the user says "today" or omits a date for a new transaction).
+            - When adding a bill (e.g. "add Toyota bill"):
+              1. ALWAYS call list_bills first to check if a matching bill already exists. Also call debts_and_assets if it might link to a debt.
+              2. If it already exists, tell the user its current details and ask if they want to update it, mark it paid, or delete it.
+              3. If it does NOT exist and required info is missing (especially the due day of month 1-31, or optional typical amount / linked debt), ask concise follow-up questions before calling add_bill. Once the user replies with the missing details, call add_bill right away.
+            - When marking a bill paid or linking a transaction to a bill:
+              1. Call list_bills (and find_transactions if linking a transaction) to get the exact bill_id and transaction_id.
+              2. Call mark_bill_paid with bill_id, amount, and optional transaction_id.
+            - When adding a transaction: if description and amount are given, infer the best category from list_categories (or ask if ambiguous) and call add_transaction. If the amount is missing, ask for it first.
+            - When deleting a bill, transaction, or debt: only delete when the user explicitly asked to delete/remove it, look up its ID first, then confirm what was removed.
+            - After any write action, clearly confirm what was saved/updated/deleted in 1-3 short sentences.
             """;
     }
 
@@ -129,7 +143,7 @@ public sealed class ChatService(
             ["model"] = _opt.Model,
             ["stream"] = false,
             ["messages"] = messages.DeepClone(),
-            ["options"] = new JsonObject { ["temperature"] = 0.1, ["num_ctx"] = 8192 },
+            ["options"] = new JsonObject { ["temperature"] = 0.1, ["num_ctx"] = 12288 },
         };
         if (withTools) body["tools"] = ChatTools.Definitions();
 
@@ -147,8 +161,14 @@ public sealed class ChatService(
     private static string Clip(string s, int max) => s.Length > max ? s[..max] : s;
 }
 
-/// <summary>The lookups the chat model may run. All arithmetic happens here.</summary>
-internal sealed class ChatTools(BudgetDbContext db, IReadOnlyList<string> householdIds)
+/// <summary>Read and write tools the chat model may invoke. All arithmetic and persistence happen here.</summary>
+internal sealed class ChatTools(
+    BudgetDbContext db,
+    AiClassificationService aiClassify,
+    BudgetEtlService etl,
+    string userId,
+    string displayName,
+    IReadOnlyList<string> householdIds)
 {
     private static readonly CultureInfo Usd = CultureInfo.GetCultureInfo("en-US");
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = false };
@@ -156,33 +176,113 @@ internal sealed class ChatTools(BudgetDbContext db, IReadOnlyList<string> househ
 
     public static JsonArray Definitions() =>
     [
+        // ── Read tools ───────────────────────────────────────────────────────
         Tool("spending_summary",
-            "Spending, income and net per month for a range of months, with totals, monthly averages and each category's total and monthly average. Use for overviews, comparisons between months, and 'how much did we spend'.",
-            Props(("start_month", "string", "First month, YYYY-MM"), ("end_month", "string", "Last month, YYYY-MM (same as start for one month)")),
+            "Spending, income and net per month for a range of months, with totals, monthly averages and each category's total. Use for overviews and comparisons.",
+            Props(("start_month", "string", "First month, YYYY-MM"), ("end_month", "string", "Last month, YYYY-MM")),
             "start_month", "end_month"),
         Tool("category_spending",
-            "One category's spending per month in a range, with total, monthly average, change between the first and last month, and its top merchants.",
-            Props(("category", "string", "Category name, e.g. Groceries, Dining, Utilities"),
+            "One category's spending per month in a range, with total, monthly average, change, and top merchants.",
+            Props(("category", "string", "Category name, e.g. Groceries, Dining, Utilities, Investments"),
                   ("start_month", "string", "YYYY-MM"), ("end_month", "string", "YYYY-MM")),
             "category", "start_month", "end_month"),
         Tool("find_transactions",
-            "Search transactions by words (matched against the description and the category name) and/or a category and/or dates. Returns the count and total of all matches plus up to 25 of them, largest first. Bank descriptions are terse (e.g. 'CHASE CREDIT CRD EPAY'), so prefer one or two key words like 'chase' or 'amazon'.",
-            Props(("text", "string", "Words in the description, e.g. 'amazon' (optional)"),
+            "Search transactions by words, category, dates, or min amount. Returns transaction_id, date, description, amount, and category for up to 25 matches.",
+            Props(("text", "string", "Words in description or alias, e.g. 'toyota', 'metro' (optional)"),
                   ("category", "string", "Category name (optional)"),
                   ("start_date", "string", "YYYY-MM-DD (optional)"), ("end_date", "string", "YYYY-MM-DD (optional)"),
-                  ("min_amount", "number", "Only amounts at least this big (optional)"))),
-        Tool("list_categories", "The category names this household uses.", Props()),
-        Tool("debts_and_assets", "Current debts (balances, minimum payments, interest) and assets, with totals and net worth.", Props()),
+                  ("min_amount", "number", "Minimum dollar amount (optional)"))),
+        Tool("list_categories", "All built-in and custom category names this household uses.", Props()),
+        Tool("debts_and_assets", "Active and paid-off debts (with debt_id, balance, minimum payment, APR) and assets, with totals and net worth.", Props()),
+        Tool("list_bills", "All active household bills with bill_id, name, amount, due day_of_month, linked_debt, whether paid this month, and linked transaction.", Props()),
+
+        // ── Bill action tools ────────────────────────────────────────────────
+        Tool("add_bill",
+            "Create a new recurring monthly bill. Always call list_bills first to check if it already exists, and ask the user for missing details like day_of_month before calling.",
+            Props(("name", "string", "Bill name, e.g. 'Toyota Financial', 'MetroPCS Phone'"),
+                  ("day_of_month", "integer", "Due day of month (1-28, or 31 for end of month)"),
+                  ("amount", "number", "Typical monthly dollar amount (optional, omit if variable)"),
+                  ("linked_debt_id", "integer", "Optional debt_id from debts_and_assets to auto-deduct when paid"),
+                  ("notes", "string", "Optional notes, e.g. 'Paid from wife account'")),
+            "name", "day_of_month"),
+        Tool("update_or_delete_bill",
+            "Update or delete an existing bill by bill_id (from list_bills).",
+            Props(("bill_id", "integer", "The bill_id from list_bills"),
+                  ("action", "string", "'update' or 'delete'"),
+                  ("name", "string", "New name (optional, for update)"),
+                  ("day_of_month", "integer", "New due day 1-31 (optional, for update)"),
+                  ("amount", "number", "New typical amount (optional, for update)"),
+                  ("linked_debt_id", "integer", "Link to a debt_id, or 0 to unlink (optional, for update)"),
+                  ("notes", "string", "New notes (optional, for update)")),
+            "bill_id", "action"),
+        Tool("mark_bill_paid",
+            "Mark a bill as paid for this month and/or link an existing transaction_id to it. Also auto-deducts from any linked debt.",
+            Props(("bill_id", "integer", "The bill_id from list_bills"),
+                  ("amount", "number", "Amount paid in dollars (optional; defaults to linked transaction amount or bill amount)"),
+                  ("transaction_id", "integer", "Optional transaction_id from find_transactions to link to this bill payment")),
+            "bill_id"),
+
+        // ── Transaction, Debt, Budget Goal & Rule action tools ───────────────
+        Tool("add_transaction",
+            "Add a new transaction (expense or income) directly to the budget.",
+            Props(("description", "string", "Merchant or description, e.g. 'Toyota Car Payment', 'HEB Groceries', 'Paycheck'"),
+                  ("amount", "number", "Positive dollar amount"),
+                  ("category", "string", "Category name from list_categories (use 'Income' for income, 'Investments' for Robinhood/Coinbase, etc.)"),
+                  ("date", "string", "Date YYYY-MM-DD (optional; defaults to today)"),
+                  ("notes", "string", "Optional note")),
+            "description", "amount", "category"),
+        Tool("update_or_delete_transaction",
+            "Edit (recategorize, rename alias, update amount or notes) or delete a transaction by transaction_id (from find_transactions).",
+            Props(("transaction_id", "integer", "The transaction_id from find_transactions"),
+                  ("action", "string", "'update' or 'delete'"),
+                  ("category", "string", "New category name (optional, for update)"),
+                  ("alias", "string", "Friendly display name (optional, for update)"),
+                  ("amount", "number", "New positive dollar amount (optional, for update)"),
+                  ("notes", "string", "Notes (optional, for update)")),
+            "transaction_id", "action"),
+        Tool("manage_debt",
+            "Add, update, log a payment on, mark paid off, reopen, or delete a debt.",
+            Props(("action", "string", "One of: 'add', 'log_payment', 'update', 'mark_paid', 'reopen', 'delete'"),
+                  ("debt_id", "integer", "Required for log_payment, update, mark_paid, reopen, delete (get from debts_and_assets)"),
+                  ("creditor_name", "string", "Creditor name (required for add, optional for update)"),
+                  ("type", "string", "'CreditCard', 'AutoLoan', 'PersonalLoan', or 'Other' (optional)"),
+                  ("balance", "number", "Current balance in dollars (for add, update, or reopen)"),
+                  ("payment_amount", "number", "Payment amount to subtract from balance (for log_payment)"),
+                  ("minimum_payment", "number", "Monthly minimum payment (optional)"),
+                  ("interest_rate", "number", "APR percent (optional)"),
+                  ("notes", "string", "Optional notes")),
+            "action"),
+        Tool("set_budget_goal",
+            "Set or update a monthly budget limit for a category (set monthly_limit to 0 to remove).",
+            Props(("category", "string", "Category name from list_categories"),
+                  ("monthly_limit", "number", "Monthly dollar limit (0 removes the goal)"),
+                  ("month", "string", "Month YYYY-MM (optional; defaults to current month)")),
+            "category", "monthly_limit"),
+        Tool("add_merchant_rule",
+            "Create a merchant auto-rename and auto-categorize rule (e.g. keyword 'metro' -> alias 'Phone Bill (MetroPCS)', category 'Utilities') and immediately apply it to existing transactions.",
+            Props(("keyword", "string", "Text to match in bank descriptions, e.g. 'metro', 'mustang'"),
+                  ("category", "string", "Category name from list_categories"),
+                  ("alias", "string", "Optional friendly name to display instead of raw bank text")),
+            "keyword", "category"),
     ];
 
     public string Describe(string name, JsonObject a) => name switch
     {
-        "spending_summary"  => $"Spending summary {Str(a, "start_month")} to {Str(a, "end_month")}",
-        "category_spending" => $"{Str(a, "category")} spending {Str(a, "start_month")} to {Str(a, "end_month")}",
-        "find_transactions" => "Transaction search" + (Str(a, "text") is { Length: > 0 } t ? $" \"{t}\"" : "") +
-                               (Str(a, "category") is { Length: > 0 } c ? $" in {c}" : ""),
-        "list_categories"   => "Category list",
-        "debts_and_assets"  => "Debts and assets",
+        "spending_summary"            => $"Spending summary {Str(a, "start_month")} to {Str(a, "end_month")}",
+        "category_spending"           => $"{Str(a, "category")} spending {Str(a, "start_month")} to {Str(a, "end_month")}",
+        "find_transactions"           => "Transaction search" + (Str(a, "text") is { Length: > 0 } t ? $" \"{t}\"" : "") +
+                                         (Str(a, "category") is { Length: > 0 } c ? $" in {c}" : ""),
+        "list_categories"             => "Category list",
+        "debts_and_assets"            => "Debts and assets",
+        "list_bills"                  => "Bills list",
+        "add_bill"                    => $"Added bill \"{Str(a, "name")}\"",
+        "update_or_delete_bill"       => $"{Str(a, "action")} bill #{Int(a, "bill_id")}",
+        "mark_bill_paid"              => $"Marked bill #{Int(a, "bill_id")} paid",
+        "add_transaction"             => $"Added transaction \"{Str(a, "description")}\"",
+        "update_or_delete_transaction"=> $"{Str(a, "action")} transaction #{Int(a, "transaction_id")}",
+        "manage_debt"                 => $"Debt: {Str(a, "action")}",
+        "set_budget_goal"             => $"Budget goal: {Str(a, "category")}",
+        "add_merchant_rule"           => $"Added rule \"{Str(a, "keyword")}\"",
         _ => name
     };
 
@@ -192,11 +292,20 @@ internal sealed class ChatTools(BudgetDbContext db, IReadOnlyList<string> househ
         {
             object result = name switch
             {
-                "spending_summary"  => await SpendingSummaryAsync(Month(a, "start_month"), Month(a, "end_month"), ct),
-                "category_spending" => await CategorySpendingAsync(Str(a, "category"), Month(a, "start_month"), Month(a, "end_month"), ct),
-                "find_transactions" => await FindAsync(a, ct),
-                "list_categories"   => (await NamesAsync(ct)).Values.Order().ToList(),
-                "debts_and_assets"  => await DebtsAndAssetsAsync(ct),
+                "spending_summary"             => await SpendingSummaryAsync(Month(a, "start_month"), Month(a, "end_month"), ct),
+                "category_spending"            => await CategorySpendingAsync(Str(a, "category"), Month(a, "start_month"), Month(a, "end_month"), ct),
+                "find_transactions"            => await FindAsync(a, ct),
+                "list_categories"              => (await NamesAsync(ct)).Values.Order().ToList(),
+                "debts_and_assets"             => await DebtsAndAssetsAsync(ct),
+                "list_bills"                   => await ListBillsAsync(ct),
+                "add_bill"                     => await AddBillAsync(a, ct),
+                "update_or_delete_bill"        => await UpdateOrDeleteBillAsync(a, ct),
+                "mark_bill_paid"               => await MarkBillPaidAsync(a, ct),
+                "add_transaction"              => await AddTransactionAsync(a, ct),
+                "update_or_delete_transaction" => await UpdateOrDeleteTransactionAsync(a, ct),
+                "manage_debt"                  => await ManageDebtAsync(a, ct),
+                "set_budget_goal"              => await SetBudgetGoalAsync(a, ct),
+                "add_merchant_rule"            => await AddMerchantRuleAsync(a, ct),
                 _ => new { error = $"Unknown tool {name}" }
             };
             return JsonSerializer.Serialize(result, Json);
@@ -216,7 +325,7 @@ internal sealed class ChatTools(BudgetDbContext db, IReadOnlyList<string> househ
         return (first.ToString("yyyy-MM-dd"), last.ToString("yyyy-MM-dd"));
     }
 
-    // ── tools ────────────────────────────────────────────────────────────────
+    // ── Read tools ───────────────────────────────────────────────────────────
 
     private async Task<object> SpendingSummaryAsync(DateOnly start, DateOnly end, CancellationToken ct)
     {
@@ -291,27 +400,23 @@ internal sealed class ChatTools(BudgetDbContext db, IReadOnlyList<string> househ
         var catName = Str(a, "category").Trim();
         var start = Date(a, "start_date") ?? DateOnly.MinValue;
         var end = Date(a, "end_date") ?? DateOnly.MaxValue;
-        var min = a["min_amount"] is JsonValue v && v.TryGetValue<decimal>(out var d) ? d : (decimal?)null;
+        var min = Dec(a, "min_amount");
         ExpenseCategory? cat = catName.Length > 0 ? await ResolveCategoryAsync(catName, ct).ConfigureAwait(false) : null;
 
         var q = db.ParsedTransactions.AsNoTracking()
             .Where(t => householdIds.Contains(t.UserId) && !t.IsSplit && t.PostedDate >= start && t.PostedDate <= end);
         if (cat is not null) q = q.Where(t => t.Category == cat);
-        var all = await q.Select(t => new { t.PostedDate, t.Description, t.Alias, t.Amount, t.Category }).ToListAsync(ct).ConfigureAwait(false);
+        var all = await q.Select(t => new { t.Id, t.PostedDate, t.Description, t.Alias, t.Amount, t.Category }).ToListAsync(ct).ConfigureAwait(false);
         if (min is not null) all = all.Where(t => Math.Abs(t.Amount) >= min).ToList();
 
         var names = await NamesAsync(ct).ConfigureAwait(false);
         if (text.Length > 0)
         {
-            // Every word must appear somewhere in the description, the alias or the category name, so
-            // "chase payment" finds "CHASE CREDIT CRD DES:EPAY" (category "Chase Credit (card payment)").
             var words = text.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             all = all.Where(t =>
             {
                 var hay = $"{t.Description} {t.Alias} {Name(names, t.Category)}";
-                return words.All(w => System.Text.RegularExpressions.Regex.IsMatch(
-                    hay, $@"\b{System.Text.RegularExpressions.Regex.Escape(w)}",
-                    System.Text.RegularExpressions.RegexOptions.IgnoreCase));
+                return words.All(w => hay.Contains(w, StringComparison.OrdinalIgnoreCase));
             }).ToList();
         }
         return new
@@ -322,10 +427,12 @@ internal sealed class ChatTools(BudgetDbContext db, IReadOnlyList<string> househ
             first_date = all.Count == 0 ? null : all.Min(t => t.PostedDate).ToString("yyyy-MM-dd"),
             last_date = all.Count == 0 ? null : all.Max(t => t.PostedDate).ToString("yyyy-MM-dd"),
             shown = Math.Min(25, all.Count),
-            transactions = all.OrderByDescending(t => Math.Abs(t.Amount)).Take(25).Select(t => new
+            transactions = all.OrderByDescending(t => t.PostedDate).ThenByDescending(t => Math.Abs(t.Amount)).Take(25).Select(t => new
             {
+                transaction_id = t.Id,
                 date = t.PostedDate.ToString("yyyy-MM-dd"),
                 description = t.Alias ?? t.Description,
+                raw_description = t.Description,
                 amount = Money(t.Amount),
                 category = Name(names, t.Category),
             }),
@@ -334,17 +441,540 @@ internal sealed class ChatTools(BudgetDbContext db, IReadOnlyList<string> househ
 
     private async Task<object> DebtsAndAssetsAsync(CancellationToken ct)
     {
-        var debts = await db.Debts.AsNoTracking().Where(x => householdIds.Contains(x.UserId) && x.IsActive).ToListAsync(ct).ConfigureAwait(false);
+        var allDebts = await db.Debts.AsNoTracking()
+            .Where(x => householdIds.Contains(x.UserId))
+            .OrderByDescending(x => x.IsActive).ThenBy(x => x.CreditorName)
+            .ToListAsync(ct).ConfigureAwait(false);
+        var activeDebts = allDebts.Where(d => d.IsActive).ToList();
         var assets = await db.Assets.AsNoTracking().Where(x => householdIds.Contains(x.UserId)).ToListAsync(ct).ConfigureAwait(false);
         return new
         {
-            debts = debts.Select(x => new { name = x.CreditorName, type = x.Type.ToString(), balance = Money(x.Balance),
-                                            minimum_payment = Money(x.MinimumPayment), interest_rate_percent = x.InterestRate }),
-            total_debt = Money(debts.Sum(x => x.Balance)),
-            total_minimum_payments = Money(debts.Sum(x => x.MinimumPayment)),
+            active_debts = activeDebts.Select(x => new
+            {
+                debt_id = x.Id,
+                name = x.CreditorName,
+                type = x.Type.ToString(),
+                balance = Money(x.Balance),
+                minimum_payment = Money(x.MinimumPayment),
+                interest_rate_percent = x.InterestRate,
+                notes = x.Notes
+            }),
+            paid_off_debts = allDebts.Where(d => !d.IsActive).Select(x => new
+            {
+                debt_id = x.Id,
+                name = x.CreditorName,
+                type = x.Type.ToString(),
+                notes = x.Notes
+            }),
+            total_debt = Money(activeDebts.Sum(x => x.Balance)),
+            total_minimum_payments = Money(activeDebts.Sum(x => x.MinimumPayment)),
             assets = assets.Select(x => new { name = x.Name, type = x.Type.ToString(), value = Money(x.Value) }),
             total_assets = Money(assets.Sum(x => x.Value)),
-            net_worth = Money(assets.Sum(x => x.Value) - debts.Sum(x => x.Balance)),
+            net_worth = Money(assets.Sum(x => x.Value) - activeDebts.Sum(x => x.Balance)),
+        };
+    }
+
+    private async Task<object> ListBillsAsync(CancellationToken ct)
+    {
+        await etl.AutoMatchBillsAsync(userId, null, ct).ConfigureAwait(false);
+
+        var today = DateOnly.FromDateTime(DateTime.Today);
+        var monthStart = new DateOnly(today.Year, today.Month, 1);
+
+        var bills = await db.BillAlerts
+            .Where(b => householdIds.Contains(b.UserId) && b.IsActive)
+            .Include(b => b.LinkedDebt)
+            .Include(b => b.Payments.Where(p => p.Month == monthStart))
+            .OrderBy(b => b.DayOfMonth == 31 ? 32 : b.DayOfMonth)
+            .AsNoTracking()
+            .ToListAsync(ct).ConfigureAwait(false);
+
+        return new
+        {
+            month = monthStart.ToString("yyyy-MM"),
+            count = bills.Count,
+            paid_count = bills.Count(b => b.Payments.Any()),
+            unpaid_count = bills.Count(b => !b.Payments.Any()),
+            bills = bills.Select(b =>
+            {
+                var pmt = b.Payments.FirstOrDefault();
+                return new
+                {
+                    bill_id = b.Id,
+                    name = b.Name,
+                    amount = b.Amount.HasValue ? Money(b.Amount.Value) : "variable",
+                    day_of_month = b.DayOfMonth == 31 ? "end of month (31)" : b.DayOfMonth.ToString(CultureInfo.InvariantCulture),
+                    linked_debt_id = b.LinkedDebtId,
+                    linked_debt = b.LinkedDebt?.CreditorName,
+                    paid_this_month = pmt is not null,
+                    paid_amount = pmt is not null ? Money(pmt.Amount) : null,
+                    linked_transaction_id = pmt?.LinkedTransactionId,
+                    notes = b.Notes
+                };
+            })
+        };
+    }
+
+    // ── Write tools ──────────────────────────────────────────────────────────
+
+    private async Task<object> AddBillAsync(JsonObject a, CancellationToken ct)
+    {
+        var name = Str(a, "name").Trim();
+        if (string.IsNullOrWhiteSpace(name))
+            throw new ArgumentException("Bill name is required.");
+
+        var day = Int(a, "day_of_month") ?? throw new ArgumentException("day_of_month (1-31) is required.");
+        if (day < 1 || day > 31)
+            throw new ArgumentException("day_of_month must be between 1 and 31.");
+
+        var existing = await db.BillAlerts.AsNoTracking()
+            .FirstOrDefaultAsync(b => householdIds.Contains(b.UserId) && b.IsActive &&
+                b.Name.ToLower() == name.ToLower(), ct).ConfigureAwait(false);
+        if (existing is not null)
+            return new { already_exists = true, bill_id = existing.Id, name = existing.Name, day_of_month = existing.DayOfMonth, amount = existing.Amount.HasValue ? Money(existing.Amount.Value) : "variable" };
+
+        var amount = Dec(a, "amount");
+        if (amount.HasValue && amount.Value <= 0m) amount = null;
+
+        var linkedDebtId = Int(a, "linked_debt_id");
+        if (linkedDebtId.HasValue && linkedDebtId.Value > 0)
+        {
+            var validDebt = await db.Debts.AnyAsync(d => d.Id == linkedDebtId.Value && householdIds.Contains(d.UserId), ct).ConfigureAwait(false);
+            if (!validDebt) linkedDebtId = null;
+        }
+        else linkedDebtId = null;
+
+        var bill = new BillAlert
+        {
+            UserId = userId,
+            Name = name,
+            Amount = amount,
+            DayOfMonth = day,
+            LinkedDebtId = linkedDebtId,
+            Notes = Str(a, "notes").Trim(),
+            AddedByName = displayName,
+            IsActive = true
+        };
+        db.BillAlerts.Add(bill);
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+
+        // Immediately check if this month's synced bank feed already has a matching payment
+        var autoMatched = await etl.AutoMatchBillsAsync(userId, null, ct).ConfigureAwait(false);
+
+        return new
+        {
+            ok = true,
+            bill_id = bill.Id,
+            name = bill.Name,
+            day_of_month = bill.DayOfMonth,
+            amount = bill.Amount.HasValue ? Money(bill.Amount.Value) : "variable",
+            linked_debt_id = bill.LinkedDebtId,
+            auto_matched_this_month = autoMatched > 0
+        };
+    }
+
+    private async Task<object> UpdateOrDeleteBillAsync(JsonObject a, CancellationToken ct)
+    {
+        var billId = Int(a, "bill_id") ?? throw new ArgumentException("bill_id is required.");
+        var action = Str(a, "action").Trim().ToLowerInvariant();
+        var bill = await db.BillAlerts
+            .FirstOrDefaultAsync(b => b.Id == billId && householdIds.Contains(b.UserId) && b.IsActive, ct)
+            .ConfigureAwait(false);
+        if (bill is null) throw new ArgumentException($"Active bill #{billId} not found.");
+
+        if (action == "delete")
+        {
+            bill.IsActive = false;
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            return new { ok = true, deleted = true, bill_id = bill.Id, name = bill.Name };
+        }
+
+        if (action != "update")
+            throw new ArgumentException("action must be 'update' or 'delete'.");
+
+        var newName = Str(a, "name").Trim();
+        if (!string.IsNullOrWhiteSpace(newName)) bill.Name = newName;
+
+        var newDay = Int(a, "day_of_month");
+        if (newDay.HasValue)
+        {
+            if (newDay.Value < 1 || newDay.Value > 31) throw new ArgumentException("day_of_month must be 1-31.");
+            bill.DayOfMonth = newDay.Value;
+        }
+
+        var newAmount = Dec(a, "amount");
+        if (newAmount.HasValue) bill.Amount = newAmount.Value > 0 ? newAmount.Value : null;
+
+        var newDebtId = Int(a, "linked_debt_id");
+        if (newDebtId.HasValue)
+        {
+            if (newDebtId.Value <= 0) bill.LinkedDebtId = null;
+            else if (await db.Debts.AnyAsync(d => d.Id == newDebtId.Value && householdIds.Contains(d.UserId), ct).ConfigureAwait(false))
+                bill.LinkedDebtId = newDebtId.Value;
+        }
+
+        if (a.ContainsKey("notes")) bill.Notes = Str(a, "notes").Trim();
+
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+        return new
+        {
+            ok = true,
+            bill_id = bill.Id,
+            name = bill.Name,
+            day_of_month = bill.DayOfMonth,
+            amount = bill.Amount.HasValue ? Money(bill.Amount.Value) : "variable",
+            linked_debt_id = bill.LinkedDebtId,
+            notes = bill.Notes
+        };
+    }
+
+    private async Task<object> MarkBillPaidAsync(JsonObject a, CancellationToken ct)
+    {
+        var billId = Int(a, "bill_id") ?? throw new ArgumentException("bill_id is required.");
+        var txId = Int(a, "transaction_id");
+
+        var today = DateOnly.FromDateTime(DateTime.Today);
+        var monthKey = new DateOnly(today.Year, today.Month, 1);
+
+        var bill = await db.BillAlerts
+            .Include(b => b.LinkedDebt)
+            .Include(b => b.Payments.Where(p => p.Month == monthKey))
+            .FirstOrDefaultAsync(b => b.Id == billId && householdIds.Contains(b.UserId) && b.IsActive, ct)
+            .ConfigureAwait(false);
+        if (bill is null) throw new ArgumentException($"Active bill #{billId} not found.");
+
+        ParsedTransaction? linkedTx = null;
+        if (txId.HasValue && txId.Value > 0)
+        {
+            linkedTx = await db.ParsedTransactions
+                .FirstOrDefaultAsync(t => t.Id == txId.Value && householdIds.Contains(t.UserId), ct)
+                .ConfigureAwait(false);
+            if (linkedTx is null) throw new ArgumentException($"Transaction #{txId.Value} not found.");
+        }
+
+        var paidAmount = Dec(a, "amount") ?? (linkedTx is not null ? Math.Abs(linkedTx.Amount) : bill.Amount ?? 0m);
+        if (paidAmount < 0m) paidAmount = Math.Abs(paidAmount);
+
+        var existing = bill.Payments.FirstOrDefault(p => p.Month == monthKey);
+        if (existing is not null)
+        {
+            if (linkedTx is not null) existing.LinkedTransactionId = linkedTx.Id;
+            if (paidAmount > 0m) existing.Amount = paidAmount;
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            return new
+            {
+                ok = true,
+                already_paid = true,
+                bill_id = bill.Id,
+                bill_name = bill.Name,
+                amount = Money(existing.Amount),
+                linked_transaction_id = existing.LinkedTransactionId,
+                linked_transaction = linkedTx is not null ? (linkedTx.Alias ?? linkedTx.Description) : null
+            };
+        }
+
+        var deductedDebt = false;
+        decimal? newDebtBalance = null;
+        if (bill.LinkedDebtId.HasValue && paidAmount > 0m)
+        {
+            var debt = bill.LinkedDebt
+                ?? await db.Debts.FindAsync(new object[] { bill.LinkedDebtId.Value }, ct).ConfigureAwait(false);
+            if (debt is not null && householdIds.Contains(debt.UserId))
+            {
+                debt.Balance = Math.Max(0m, debt.Balance - paidAmount);
+                if (debt.Balance == 0m) debt.IsActive = false;
+                debt.UpdatedUtc = DateTime.UtcNow;
+                deductedDebt = true;
+                newDebtBalance = debt.Balance;
+            }
+        }
+
+        var payment = new BillPayment
+        {
+            BillAlertId = bill.Id,
+            Month = monthKey,
+            Amount = paidAmount,
+            AcknowledgedByName = displayName,
+            DebtDeducted = deductedDebt,
+            LinkedTransactionId = linkedTx?.Id
+        };
+        db.BillPayments.Add(payment);
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+
+        return new
+        {
+            ok = true,
+            bill_id = bill.Id,
+            bill_name = bill.Name,
+            month = monthKey.ToString("yyyy-MM"),
+            amount = Money(paidAmount),
+            linked_transaction_id = linkedTx?.Id,
+            linked_transaction = linkedTx is not null ? (linkedTx.Alias ?? linkedTx.Description) : null,
+            debt_deducted = deductedDebt,
+            remaining_debt_balance = newDebtBalance.HasValue ? Money(newDebtBalance.Value) : null
+        };
+    }
+
+    private async Task<object> AddTransactionAsync(JsonObject a, CancellationToken ct)
+    {
+        var desc = Str(a, "description").Trim();
+        if (string.IsNullOrWhiteSpace(desc)) throw new ArgumentException("description is required.");
+        var amount = Dec(a, "amount") ?? throw new ArgumentException("amount is required.");
+        if (amount <= 0m) throw new ArgumentException("amount must be greater than 0.");
+
+        var catName = Str(a, "category").Trim();
+        var cat = string.IsNullOrWhiteSpace(catName)
+            ? ExpenseCategory.Uncategorized
+            : await ResolveCategoryAsync(catName, ct).ConfigureAwait(false);
+
+        var date = Date(a, "date") ?? DateOnly.FromDateTime(DateTime.Today);
+        var notes = Str(a, "notes").Trim();
+        var uniqueRef = $"chat:{Guid.NewGuid():N}";
+        var hash = ExpenseClassifier.ComputeDedupeHash(date, amount, desc, uniqueRef, userId);
+
+        var tx = new ParsedTransaction
+        {
+            UserId = userId,
+            PostedDate = date,
+            Description = desc.Length <= 512 ? desc : desc[..512],
+            Amount = amount,
+            Category = cat,
+            Source = StatementSource.Unknown,
+            SourceFileName = "chat",
+            DedupeHash = hash,
+            CategoryOverridden = true,
+            Notes = string.IsNullOrWhiteSpace(notes) ? null : notes
+        };
+        db.ParsedTransactions.Add(tx);
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+
+        await etl.AutoMatchBillsAsync(userId, null, ct).ConfigureAwait(false);
+
+        var names = await NamesAsync(ct).ConfigureAwait(false);
+        return new
+        {
+            ok = true,
+            transaction_id = tx.Id,
+            date = tx.PostedDate.ToString("yyyy-MM-dd"),
+            description = tx.Description,
+            amount = Money(tx.Amount),
+            category = Name(names, tx.Category)
+        };
+    }
+
+    private async Task<object> UpdateOrDeleteTransactionAsync(JsonObject a, CancellationToken ct)
+    {
+        var txId = Int(a, "transaction_id") ?? throw new ArgumentException("transaction_id is required.");
+        var action = Str(a, "action").Trim().ToLowerInvariant();
+
+        var tx = await db.ParsedTransactions
+            .FirstOrDefaultAsync(t => t.Id == txId && householdIds.Contains(t.UserId), ct)
+            .ConfigureAwait(false);
+        if (tx is null) throw new ArgumentException($"Transaction #{txId} not found.");
+
+        if (action == "delete")
+        {
+            var removedDesc = tx.Alias ?? tx.Description;
+            var removedAmt = Money(tx.Amount);
+            db.ParsedTransactions.Remove(tx);
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            return new { ok = true, deleted = true, transaction_id = txId, description = removedDesc, amount = removedAmt };
+        }
+
+        if (action != "update")
+            throw new ArgumentException("action must be 'update' or 'delete'.");
+
+        var catName = Str(a, "category").Trim();
+        if (!string.IsNullOrWhiteSpace(catName))
+        {
+            tx.Category = await ResolveCategoryAsync(catName, ct).ConfigureAwait(false);
+            tx.CategoryOverridden = true;
+        }
+        if (a.ContainsKey("alias"))
+        {
+            var alias = Str(a, "alias").Trim();
+            tx.Alias = string.IsNullOrWhiteSpace(alias) ? null : alias;
+        }
+        var newAmt = Dec(a, "amount");
+        if (newAmt.HasValue && newAmt.Value > 0m) tx.Amount = newAmt.Value;
+        if (a.ContainsKey("notes"))
+        {
+            var notes = Str(a, "notes").Trim();
+            tx.Notes = string.IsNullOrWhiteSpace(notes) ? null : notes;
+        }
+
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+        var names = await NamesAsync(ct).ConfigureAwait(false);
+        return new
+        {
+            ok = true,
+            transaction_id = tx.Id,
+            description = tx.Alias ?? tx.Description,
+            amount = Money(tx.Amount),
+            category = Name(names, tx.Category)
+        };
+    }
+
+    private async Task<object> ManageDebtAsync(JsonObject a, CancellationToken ct)
+    {
+        var action = Str(a, "action").Trim().ToLowerInvariant();
+
+        if (action == "add")
+        {
+            var creditor = Str(a, "creditor_name").Trim();
+            if (string.IsNullOrWhiteSpace(creditor)) throw new ArgumentException("creditor_name is required.");
+            var balance = Math.Max(0m, Dec(a, "balance") ?? throw new ArgumentException("balance is required."));
+            var typeStr = Str(a, "type").Trim();
+            var dtype = Enum.TryParse<DebtType>(typeStr, true, out var parsed) ? parsed : DebtType.Other;
+
+            var debt = new Debt
+            {
+                UserId = userId,
+                CreditorName = creditor,
+                Type = dtype,
+                Balance = balance,
+                MinimumPayment = Math.Max(0m, Dec(a, "minimum_payment") ?? 0m),
+                InterestRate = Math.Max(0m, Dec(a, "interest_rate") ?? 0m),
+                Notes = Str(a, "notes").Trim(),
+                IsActive = balance > 0m,
+                UpdatedUtc = DateTime.UtcNow,
+                AddedByName = displayName
+            };
+            db.Debts.Add(debt);
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            return new { ok = true, debt_id = debt.Id, name = debt.CreditorName, balance = Money(debt.Balance), is_active = debt.IsActive };
+        }
+
+        var debtId = Int(a, "debt_id") ?? throw new ArgumentException("debt_id is required (get it from debts_and_assets).");
+        var existing = await db.Debts
+            .FirstOrDefaultAsync(d => d.Id == debtId && householdIds.Contains(d.UserId), ct)
+            .ConfigureAwait(false);
+        if (existing is null) throw new ArgumentException($"Debt #{debtId} not found.");
+
+        switch (action)
+        {
+            case "log_payment":
+                var pmt = Dec(a, "payment_amount") ?? throw new ArgumentException("payment_amount is required.");
+                if (pmt <= 0m) throw new ArgumentException("payment_amount must be > 0.");
+                existing.Balance = Math.Max(0m, existing.Balance - pmt);
+                if (existing.Balance == 0m) existing.IsActive = false;
+                existing.UpdatedUtc = DateTime.UtcNow;
+                await db.SaveChangesAsync(ct).ConfigureAwait(false);
+                return new { ok = true, debt_id = existing.Id, name = existing.CreditorName, payment = Money(pmt), remaining_balance = Money(existing.Balance), paid_off = !existing.IsActive };
+
+            case "mark_paid":
+                existing.Balance = 0m;
+                existing.IsActive = false;
+                existing.UpdatedUtc = DateTime.UtcNow;
+                await db.SaveChangesAsync(ct).ConfigureAwait(false);
+                return new { ok = true, debt_id = existing.Id, name = existing.CreditorName, paid_off = true };
+
+            case "reopen":
+                existing.IsActive = true;
+                var reopenBal = Dec(a, "balance");
+                if (reopenBal.HasValue && reopenBal.Value > 0m) existing.Balance = reopenBal.Value;
+                existing.UpdatedUtc = DateTime.UtcNow;
+                await db.SaveChangesAsync(ct).ConfigureAwait(false);
+                return new { ok = true, debt_id = existing.Id, name = existing.CreditorName, balance = Money(existing.Balance), is_active = true };
+
+            case "update":
+                var newName = Str(a, "creditor_name").Trim();
+                if (!string.IsNullOrWhiteSpace(newName)) existing.CreditorName = newName;
+                var newBal = Dec(a, "balance");
+                if (newBal.HasValue)
+                {
+                    existing.Balance = Math.Max(0m, newBal.Value);
+                    existing.IsActive = existing.Balance > 0m;
+                }
+                var newMin = Dec(a, "minimum_payment");
+                if (newMin.HasValue) existing.MinimumPayment = Math.Max(0m, newMin.Value);
+                var newApr = Dec(a, "interest_rate");
+                if (newApr.HasValue) existing.InterestRate = Math.Max(0m, newApr.Value);
+                if (a.ContainsKey("notes")) existing.Notes = Str(a, "notes").Trim();
+                existing.UpdatedUtc = DateTime.UtcNow;
+                await db.SaveChangesAsync(ct).ConfigureAwait(false);
+                return new { ok = true, debt_id = existing.Id, name = existing.CreditorName, balance = Money(existing.Balance), is_active = existing.IsActive };
+
+            case "delete":
+                var name = existing.CreditorName;
+                db.Debts.Remove(existing);
+                await db.SaveChangesAsync(ct).ConfigureAwait(false);
+                return new { ok = true, deleted = true, debt_id = debtId, name };
+
+            default:
+                throw new ArgumentException("action must be add, log_payment, update, mark_paid, reopen, or delete.");
+        }
+    }
+
+    private async Task<object> SetBudgetGoalAsync(JsonObject a, CancellationToken ct)
+    {
+        var cat = await ResolveCategoryAsync(Str(a, "category"), ct).ConfigureAwait(false);
+        var limit = Dec(a, "monthly_limit") ?? throw new ArgumentException("monthly_limit is required.");
+        var monthStr = Str(a, "month").Trim();
+        var today = DateOnly.FromDateTime(DateTime.Today);
+        var month = string.IsNullOrWhiteSpace(monthStr)
+            ? new DateOnly(today.Year, today.Month, 1)
+            : Month(a, "month");
+
+        var existing = await db.BudgetGoals
+            .FirstOrDefaultAsync(g => g.UserId == userId && g.Category == (int)cat && g.Month == month, ct)
+            .ConfigureAwait(false);
+
+        var names = await NamesAsync(ct).ConfigureAwait(false);
+        if (limit <= 0m)
+        {
+            if (existing is not null)
+            {
+                db.BudgetGoals.Remove(existing);
+                await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            }
+            return new { ok = true, removed = true, category = Name(names, cat), month = month.ToString("yyyy-MM") };
+        }
+
+        if (existing is null)
+        {
+            db.BudgetGoals.Add(new BudgetGoal
+            {
+                UserId = userId,
+                Category = (int)cat,
+                Month = month,
+                MonthlyLimit = limit,
+                CreatedUtc = DateTime.UtcNow
+            });
+        }
+        else
+        {
+            existing.MonthlyLimit = limit;
+        }
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+        return new { ok = true, category = Name(names, cat), month = month.ToString("yyyy-MM"), monthly_limit = Money(limit) };
+    }
+
+    private async Task<object> AddMerchantRuleAsync(JsonObject a, CancellationToken ct)
+    {
+        var keyword = Str(a, "keyword").Trim();
+        if (string.IsNullOrWhiteSpace(keyword)) throw new ArgumentException("keyword is required.");
+        var cat = await ResolveCategoryAsync(Str(a, "category"), ct).ConfigureAwait(false);
+        var alias = Str(a, "alias").Trim();
+
+        db.MerchantRules.Add(new MerchantRule
+        {
+            UserId = userId,
+            Keyword = keyword,
+            Alias = string.IsNullOrWhiteSpace(alias) ? null : alias,
+            Category = (int)cat
+        });
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+
+        var applied = await aiClassify.ApplyRulesToExistingAsync(userId, householdIds, ct).ConfigureAwait(false);
+        var names = await NamesAsync(ct).ConfigureAwait(false);
+        return new
+        {
+            ok = true,
+            keyword,
+            alias = string.IsNullOrWhiteSpace(alias) ? null : alias,
+            category = Name(names, cat),
+            existing_transactions_updated = applied.TransactionsUpdated
         };
     }
 
@@ -409,6 +1039,27 @@ internal sealed class ChatTools(BudgetDbContext db, IReadOnlyList<string> househ
     private static string Str(JsonObject a, string key) =>
         a[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : a[key]?.ToString() ?? "";
 
+    private static int? Int(JsonObject a, string key)
+    {
+        if (a[key] is not JsonValue v) return null;
+        if (v.TryGetValue<int>(out var i)) return i;
+        if (v.TryGetValue<long>(out var l)) return (int)l;
+        if (v.TryGetValue<double>(out var d)) return (int)Math.Round(d);
+        if (v.TryGetValue<string>(out var s) && int.TryParse(s.Trim(), out var parsed)) return parsed;
+        return null;
+    }
+
+    private static decimal? Dec(JsonObject a, string key)
+    {
+        if (a[key] is not JsonValue v) return null;
+        if (v.TryGetValue<decimal>(out var d)) return d;
+        if (v.TryGetValue<double>(out var dbl)) return (decimal)dbl;
+        if (v.TryGetValue<int>(out var i)) return i;
+        if (v.TryGetValue<string>(out var s) && decimal.TryParse(s.Trim().TrimStart('$'), NumberStyles.Any, CultureInfo.InvariantCulture, out var parsed))
+            return parsed;
+        return null;
+    }
+
     private static DateOnly Month(JsonObject a, string key)
     {
         var s = Str(a, key).Trim();
@@ -450,7 +1101,7 @@ internal sealed class ChatTools(BudgetDbContext db, IReadOnlyList<string> househ
 }
 
 /// <summary>
-/// Runs chat questions in the background so a slow answer never hits the Cloudflare tunnel's ~100 s response
+/// Runs chat requests in the background so a slow answer never hits the Cloudflare tunnel's ~100 s response
 /// limit: the page starts a job and polls for the result.
 /// </summary>
 public sealed class ChatJobs(IServiceScopeFactory scopes, ILogger<ChatJobs> logger)
@@ -458,7 +1109,7 @@ public sealed class ChatJobs(IServiceScopeFactory scopes, ILogger<ChatJobs> logg
     private sealed record Job(string UserId, DateTime StartedUtc, Task<ChatAnswer> Task);
     private readonly ConcurrentDictionary<string, Job> _jobs = new();
 
-    public string Start(string userId, IReadOnlyList<string> householdIds, IReadOnlyList<ChatTurn> history, string question)
+    public string Start(string userId, string displayName, IReadOnlyList<string> householdIds, IReadOnlyList<ChatTurn> history, string question)
     {
         foreach (var old in _jobs.Where(j => j.Value.StartedUtc < DateTime.UtcNow.AddMinutes(-30)).Select(j => j.Key).ToList())
             _jobs.TryRemove(old, out _);
@@ -470,12 +1121,12 @@ public sealed class ChatJobs(IServiceScopeFactory scopes, ILogger<ChatJobs> logg
             {
                 using var scope = scopes.CreateScope();
                 var chat = scope.ServiceProvider.GetRequiredService<ChatService>();
-                return await chat.AskAsync(userId, householdIds, history, question, CancellationToken.None).ConfigureAwait(false);
+                return await chat.AskAsync(userId, displayName, householdIds, history, question, CancellationToken.None).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 logger.LogError(ex, "Chat job failed");
-                return new ChatAnswer("Something went wrong answering that.", []);
+                return new ChatAnswer("Something went wrong handling that request.", []);
             }
         });
         _jobs[id] = new Job(userId, DateTime.UtcNow, task);
