@@ -100,11 +100,9 @@
             {
                 <p class="login-sub" style="color:var(--red)">@tokenError</p>
             }
-            else
-            {
-                <p class="login-sub">Request access to this instance</p>
-            }
 
+            @if (!string.IsNullOrEmpty(invitedBy) && !string.IsNullOrEmpty(token))
+            {
             <form method="post" asp-action="Register" asp-controller="Account" id="regForm">
                 @Html.AntiForgeryToken()
                 @if (!string.IsNullOrEmpty(token))
@@ -146,15 +144,14 @@
                            autocomplete="new-password" />
                 </div>
 
-                <button class="login-btn" type="submit" id="submitBtn">
-                    @(string.IsNullOrEmpty(token) ? "Request access" : "Create account")
-                </button>
+                <button class="login-btn" type="submit" id="submitBtn">Create account</button>
 
                 @if (!string.IsNullOrEmpty(error))
                 {
                     <p class="login-error">@error</p>
                 }
             </form>
+            }
 
             <p class="login-footer">
                 Already have an account? <a asp-action="Login" asp-controller="Account">Sign in</a>
@@ -163,7 +160,7 @@
     </div>
 
     <script>
-        document.getElementById('regForm').addEventListener('submit', function () {
+        document.getElementById('regForm')?.addEventListener('submit', function () {
             var btn = document.getElementById('submitBtn');
             btn.disabled = true;
             btn.textContent = 'Submitting…';

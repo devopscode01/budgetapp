@@ -13,6 +13,7 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Localization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -43,6 +44,8 @@ builder.Services.AddScoped<BudgetEtlService>();
 builder.Services.AddScoped<SpendingService>();
 builder.Services.AddScoped<BudgetGoalService>();
 builder.Services.AddScoped<LlmService>();
+builder.Services.AddMemoryCache();
+builder.Services.AddSingleton<TotpService>();
 builder.Services.AddHttpClient();
 
 // Persist data protection keys to the Data volume so cookies survive container restarts
@@ -57,6 +60,19 @@ builder.Services.AddDataProtection()
     .SetApplicationName("BudgetApp");
 
 var kc = builder.Configuration.GetSection("Keycloak");
+// Refuse to start outside Development without real Keycloak credentials. The old placeholder values
+// were published in this (public) repo, so they count as missing.
+if (!builder.Environment.IsDevelopment())
+{
+    string[] published = ["budget-web-secret-change-me", "admin"];
+    foreach (var key in new[] { "ClientSecret", "AdminPassword" })
+    {
+        var value = kc[key];
+        if (string.IsNullOrWhiteSpace(value) || published.Contains(value))
+            throw new InvalidOperationException(
+                $"Keycloak:{key} is missing or still a published placeholder. Set it in .env before starting.");
+    }
+}
 builder.Services
     .AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
     .AddCookie(o =>
@@ -74,6 +90,38 @@ builder.Services
         {
             ValidateAudience = false,   // Keycloak ROPC tokens don't set audience to client ID
             NameClaimType = "preferred_username",
+        };
+        o.Events = new JwtBearerEvents
+        {
+            // Audience isn't set on Keycloak password-grant tokens, so check the issuing client instead,
+            // and for users with 2FA on, only accept tokens from a session that passed /api/auth/token's code check.
+            OnTokenValidated = async ctx =>
+            {
+                string? Claim(string name) => ctx.SecurityToken switch
+                {
+                    JsonWebToken j when j.TryGetPayloadValue<string>(name, out var v) => v,
+                    System.IdentityModel.Tokens.Jwt.JwtSecurityToken j => j.Claims.FirstOrDefault(c => c.Type == name)?.Value,
+                    _ => null
+                };
+
+                if (!string.Equals(Claim("azp"), kc["ClientId"], StringComparison.Ordinal))
+                {
+                    ctx.Fail("Token was not issued for this app.");
+                    return;
+                }
+
+                var sub = Claim("sub");
+                var db  = ctx.HttpContext.RequestServices.GetRequiredService<BudgetDbContext>();
+                var needsTotp = await db.BudgetUsers.AsNoTracking()
+                    .AnyAsync(u => u.Id == sub && u.TotpEnabled, ctx.HttpContext.RequestAborted).ConfigureAwait(false);
+                if (!needsTotp) return;
+
+                var sid = Claim("sid");
+                var verified = sid is not null && await db.ApiTotpSessions.AsNoTracking()
+                    .AnyAsync(s => s.Sid == sid && s.UserId == sub, ctx.HttpContext.RequestAborted).ConfigureAwait(false);
+                if (!verified)
+                    ctx.Fail("Two-factor verification required.");
+            }
         };
     });
 

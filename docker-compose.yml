@@ -11,9 +11,9 @@ services:
       Budget__StatementProcessedPath: Data/Statements/Processed
       Keycloak__Authority: http://192.168.1.66:8090/realms/homelab
       Keycloak__ClientId: budget-web
-      Keycloak__ClientSecret: ${KEYCLOAK_CLIENT_SECRET:-budget-web-secret-change-me}
+      Keycloak__ClientSecret: ${KEYCLOAK_CLIENT_SECRET:?Set KEYCLOAK_CLIENT_SECRET in .env}
       Keycloak__AdminUsername: admin
-      Keycloak__AdminPassword: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
+      Keycloak__AdminPassword: ${KEYCLOAK_ADMIN_PASSWORD:?Set KEYCLOAK_ADMIN_PASSWORD in .env}
     volumes:
       - ./Data:/app/Data
     networks:

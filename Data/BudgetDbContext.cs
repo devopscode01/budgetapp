@@ -18,6 +18,7 @@ public sealed class BudgetDbContext(DbContextOptions<BudgetDbContext> options) :
     public DbSet<UserCategory> UserCategories => Set<UserCategory>();
     public DbSet<ReportToken> ReportTokens => Set<ReportToken>();
     public DbSet<BudgetGoal> BudgetGoals => Set<BudgetGoal>();
+    public DbSet<ApiTotpSession> ApiTotpSessions => Set<ApiTotpSession>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -131,6 +132,14 @@ public sealed class BudgetDbContext(DbContextOptions<BudgetDbContext> options) :
             e.HasIndex(x => new { x.UserId, x.Category, x.Month }).IsUnique();
             e.Property(x => x.UserId).HasMaxLength(128);
             e.Property(x => x.MonthlyLimit).HasPrecision(18, 2);
+        });
+
+        modelBuilder.Entity<ApiTotpSession>(e =>
+        {
+            e.HasKey(x => x.Sid);
+            e.Property(x => x.Sid).HasMaxLength(128);
+            e.Property(x => x.UserId).HasMaxLength(128);
+            e.HasIndex(x => x.UserId);
         });
 
         modelBuilder.Entity<ReportToken>(e =>
@@ -300,6 +309,19 @@ public sealed class BudgetDbContext(DbContextOptions<BudgetDbContext> options) :
                 "CreatedUtc" TEXT NOT NULL DEFAULT ''
             );
             """, cancellationToken: ct).ConfigureAwait(false);
+
+        // ApiTotpSessions table (Keycloak sessions that passed 2FA through the mobile API)
+        await Database.ExecuteSqlRawAsync(
+            """
+            CREATE TABLE IF NOT EXISTS "ApiTotpSessions" (
+                "Sid" TEXT NOT NULL CONSTRAINT "PK_ApiTotpSessions" PRIMARY KEY,
+                "UserId" TEXT NOT NULL DEFAULT '',
+                "CreatedUtc" TEXT NOT NULL DEFAULT ''
+            );
+            """, cancellationToken: ct).ConfigureAwait(false);
+        await Database.ExecuteSqlRawAsync(
+            """CREATE INDEX IF NOT EXISTS "IX_ApiTotpSessions_UserId" ON "ApiTotpSessions" ("UserId");""",
+            cancellationToken: ct).ConfigureAwait(false);
 
         // ReportTokens table
         await Database.ExecuteSqlRawAsync(

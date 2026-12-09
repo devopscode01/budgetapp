@@ -21,7 +21,8 @@ public sealed class AccountController(
     IHttpClientFactory httpFactory,
     BudgetDbContext db,
     IDataProtectionProvider dpProvider,
-    CurrentUserService currentUser) : Controller
+    CurrentUserService currentUser,
+    TotpService totpService) : Controller
 {
     private const string TwoFactorCookieName = ".Budget.TwoFactor";
     private IDataProtector TfProtector => dpProvider.CreateProtector("BudgetApp.TwoFactor.v1");
@@ -35,8 +36,9 @@ public sealed class AccountController(
     [HttpGet, AllowAnonymous]
     public IActionResult Login(string? returnUrl = null)
     {
+        returnUrl = SafeReturnUrl(returnUrl);
         if (User.Identity?.IsAuthenticated == true)
-            return Redirect(returnUrl ?? "/");
+            return LocalRedirect(returnUrl);
         ViewBag.ReturnUrl = returnUrl;
         return View();
     }
@@ -44,6 +46,7 @@ public sealed class AccountController(
     [HttpPost, AllowAnonymous, ValidateAntiForgeryToken]
     public async Task<IActionResult> Login(string username, string password, string? returnUrl, CancellationToken ct)
     {
+        returnUrl = SafeReturnUrl(returnUrl);
         ViewBag.ReturnUrl = returnUrl;
 
         if (string.IsNullOrWhiteSpace(username) || string.IsNullOrWhiteSpace(password))
@@ -125,7 +128,7 @@ public sealed class AccountController(
         {
             var tfRealmAccess = jwt.Claims.FirstOrDefault(c => c.Type == "realm_access")?.Value ?? "";
             var challenge = new TfChallenge(userId, preferredUsername, email,
-                tfRealmAccess, budgetUser.IsApproved, budgetUser.IsAdmin, returnUrl ?? "/", householdId);
+                tfRealmAccess, budgetUser.IsApproved, budgetUser.IsAdmin, returnUrl, householdId);
             var encrypted = TfProtector.Protect(JsonSerializer.Serialize(challenge));
             Response.Cookies.Append(TwoFactorCookieName, encrypted, new CookieOptions
             {
@@ -143,7 +146,7 @@ public sealed class AccountController(
         await SignInAsync(claims, ct).ConfigureAwait(false);
 
         return budgetUser.IsApproved
-            ? Redirect(returnUrl ?? "/")
+            ? LocalRedirect(returnUrl)
             : Redirect("/Account/Pending");
     }
 
@@ -171,15 +174,14 @@ public sealed class AccountController(
         if (budgetUser is null || !budgetUser.TotpEnabled || string.IsNullOrEmpty(budgetUser.TotpSecret))
             return RedirectToAction(nameof(Login));
 
-        bool valid = false;
-        try
+        if (totpService.IsLockedOut(budgetUser.Id))
         {
-            var totp = new Totp(Base32Encoding.ToBytes(budgetUser.TotpSecret));
-            valid = totp.VerifyTotp(code?.Trim() ?? "", out _, new VerificationWindow(2, 2));
+            Response.Cookies.Delete(TwoFactorCookieName);
+            TempData["Notice"] = "Too many wrong codes. Wait 15 minutes, then sign in again.";
+            return RedirectToAction(nameof(Login));
         }
-        catch { }
 
-        if (!valid)
+        if (!totpService.Verify(budgetUser, code))
         {
             ViewBag.Error = "Invalid code. Try again.";
             return View();
@@ -193,7 +195,7 @@ public sealed class AccountController(
         await SignInAsync(claims, ct).ConfigureAwait(false);
 
         return challenge.IsApproved
-            ? Redirect(challenge.ReturnUrl)
+            ? LocalRedirect(SafeReturnUrl(challenge.ReturnUrl))
             : Redirect("/Account/Pending");
     }
 
@@ -213,7 +215,11 @@ public sealed class AccountController(
     {
         if (User.Identity?.IsAuthenticated == true) return Redirect("/");
 
-        if (!string.IsNullOrEmpty(token))
+        if (string.IsNullOrEmpty(token))
+        {
+            ViewBag.TokenError = InviteOnlyMessage;
+        }
+        else
         {
             var invite = await db.Invitations
                 .FirstOrDefaultAsync(i => i.Token == token && !i.IsUsed && i.ExpiresAt > DateTime.UtcNow, ct)
@@ -231,6 +237,11 @@ public sealed class AccountController(
         return View();
     }
 
+    // Sign-up is invite-only: an existing member creates a link on their Profile page, and the newcomer
+    // joins that member's household already approved. Without a valid link nothing is created in Keycloak.
+    private const string InviteOnlyMessage =
+        "Sign-up is invite only. Ask a member of your household to send you an invite link from their Profile page.";
+
     [HttpPost, AllowAnonymous, ValidateAntiForgeryToken]
     public async Task<IActionResult> Register(
         string username, string firstName, string lastName,
@@ -238,24 +249,30 @@ public sealed class AccountController(
         string? token,
         CancellationToken ct)
     {
+        if (User.Identity?.IsAuthenticated == true) return Redirect("/");
+        if (string.IsNullOrEmpty(token))
+        {
+            ViewBag.TokenError = InviteOnlyMessage;
+            return View();
+        }
+
+        var invite = await db.Invitations.AsNoTracking()
+            .FirstOrDefaultAsync(i => i.Token == token && !i.IsUsed && i.ExpiresAt > DateTime.UtcNow, ct)
+            .ConfigureAwait(false);
+        if (invite is null)
+        {
+            ViewBag.TokenError = "This invite link is invalid or has expired. Ask your household member for a new one.";
+            return View();
+        }
+        ViewBag.Token     = token;
+        ViewBag.InvitedBy = invite.InvitedByName;
+
+        username = username?.Trim() ?? "";
+        email    = email?.Trim() ?? "";
+        password ??= "";
+        if (username.Length == 0 || email.Length == 0) { ViewBag.Error = "Enter a username and email."; return View(); }
         if (password != confirmPassword) { ViewBag.Error = "Passwords do not match."; return View(); }
         if (password.Length < 8)        { ViewBag.Error = "Password must be at least 8 characters."; return View(); }
-
-        // Validate invite token if present
-        Invitation? invite = null;
-        if (!string.IsNullOrEmpty(token))
-        {
-            invite = await db.Invitations
-                .FirstOrDefaultAsync(i => i.Token == token && !i.IsUsed && i.ExpiresAt > DateTime.UtcNow, ct)
-                .ConfigureAwait(false);
-            if (invite is null)
-            {
-                ViewBag.Error = "Invite link is invalid or expired. Ask your household member to generate a new one.";
-                return View();
-            }
-            ViewBag.Token = token;
-            ViewBag.InvitedBy = invite.InvitedByName;
-        }
 
         var kc        = config.GetSection("Keycloak");
         var authority = kc["Authority"]!;
@@ -263,6 +280,25 @@ public sealed class AccountController(
 
         var adminToken = await GetAdminTokenAsync(adminUrl, kc["AdminUsername"]!, kc["AdminPassword"]!, ct).ConfigureAwait(false);
         if (adminToken is null) { ViewBag.Error = "Registration is temporarily unavailable."; return View(); }
+
+        // Claim the invite before creating the account, so one link can't be used for two sign-ups at once.
+        var now = DateTime.UtcNow;
+        var claimed = await db.Invitations
+            .Where(i => i.Id == invite.Id && !i.IsUsed && i.ExpiresAt > now)
+            .ExecuteUpdateAsync(u => u.SetProperty(i => i.IsUsed, true).SetProperty(i => i.UsedAt, now), ct)
+            .ConfigureAwait(false);
+        if (claimed != 1)
+        {
+            ViewBag.Token = null;
+            ViewBag.TokenError = "This invite link has already been used. Ask your household member for a new one.";
+            return View();
+        }
+
+        async Task ReleaseInviteAsync() =>
+            await db.Invitations.Where(i => i.Id == invite.Id)
+                .ExecuteUpdateAsync(u => u.SetProperty(i => i.IsUsed, false).SetProperty(i => i.UsedAt, (DateTime?)null),
+                    CancellationToken.None)
+                .ConfigureAwait(false);
 
         var payload = JsonSerializer.Serialize(new
         {
@@ -272,58 +308,75 @@ public sealed class AccountController(
         });
 
         using var client = httpFactory.CreateClient();
-        var req = new HttpRequestMessage(HttpMethod.Post, $"{adminUrl}/admin/realms/{realm}/users")
+        HttpResponseMessage response;
+        try
         {
-            Headers = { { "Authorization", $"Bearer {adminToken}" } },
-            Content = new StringContent(payload, Encoding.UTF8, "application/json")
-        };
-        var response = await client.SendAsync(req, ct).ConfigureAwait(false);
+            response = await client.SendAsync(new HttpRequestMessage(HttpMethod.Post, $"{adminUrl}/admin/realms/{realm}/users")
+            {
+                Headers = { { "Authorization", $"Bearer {adminToken}" } },
+                Content = new StringContent(payload, Encoding.UTF8, "application/json")
+            }, ct).ConfigureAwait(false);
+        }
+        catch (HttpRequestException)
+        {
+            await ReleaseInviteAsync().ConfigureAwait(false);
+            ViewBag.Error = "Registration is temporarily unavailable.";
+            return View();
+        }
 
-        if (response.StatusCode == System.Net.HttpStatusCode.Conflict)
-        { ViewBag.Error = "That username or email is already in use."; return View(); }
         if (!response.IsSuccessStatusCode)
-        { ViewBag.Error = "Registration failed. Please try again."; return View(); }
-
-        // If invited, look up new user's Keycloak ID and pre-create the BudgetUser record
-        if (invite is not null)
         {
-            try
+            await ReleaseInviteAsync().ConfigureAwait(false);
+            ViewBag.Error = response.StatusCode == System.Net.HttpStatusCode.Conflict
+                ? "That username or email is already in use."
+                : "Registration failed. Please try again.";
+            return View();
+        }
+
+        // Pre-create the approved BudgetUser in the inviter's household. Keycloak's create response gives
+        // the new user's URL in Location (…/users/{id}); fall back to a search by username.
+        try
+        {
+            var newUserId = response.Headers.Location?.Segments.LastOrDefault()?.TrimEnd('/');
+            if (string.IsNullOrEmpty(newUserId))
             {
                 var search = await client.SendAsync(new HttpRequestMessage(HttpMethod.Get,
                     $"{adminUrl}/admin/realms/{realm}/users?username={Uri.EscapeDataString(username)}&exact=true")
                 { Headers = { { "Authorization", $"Bearer {adminToken}" } } }, ct).ConfigureAwait(false);
-
                 if (search.IsSuccessStatusCode)
                 {
                     using var doc = JsonDocument.Parse(await search.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
                     var users = doc.RootElement.EnumerateArray().ToList();
                     if (users.Count > 0 && users[0].TryGetProperty("id", out var idEl))
-                    {
-                        var newUserId = idEl.GetString()!;
-                        db.BudgetUsers.Add(new BudgetUser
-                        {
-                            Id          = newUserId,
-                            Email       = email,
-                            DisplayName = username,
-                            IsApproved  = true,
-                            IsAdmin     = false,
-                            CreatedUtc  = DateTime.UtcNow,
-                            ApprovedUtc = DateTime.UtcNow,
-                            HouseholdId = invite.HouseholdId
-                        });
-                        invite.IsUsed          = true;
-                        invite.UsedAt          = DateTime.UtcNow;
-                        invite.UsedByDisplayName = username;
-                        await db.SaveChangesAsync(ct).ConfigureAwait(false);
-                    }
+                        newUserId = idEl.GetString();
                 }
             }
-            catch { /* non-fatal: user can still log in, admin can approve manually */ }
+
+            if (!string.IsNullOrEmpty(newUserId)
+                && await db.BudgetUsers.FindAsync(new object[] { newUserId }, ct).ConfigureAwait(false) is null)
+            {
+                db.BudgetUsers.Add(new BudgetUser
+                {
+                    Id          = newUserId,
+                    Email       = email,
+                    DisplayName = username,
+                    IsApproved  = true,
+                    IsAdmin     = false,
+                    CreatedUtc  = DateTime.UtcNow,
+                    ApprovedUtc = DateTime.UtcNow,
+                    HouseholdId = invite.HouseholdId
+                });
+            }
+            var used = await db.Invitations.FirstAsync(i => i.Id == invite.Id, ct).ConfigureAwait(false);
+            used.UsedByDisplayName = username;
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or DbUpdateException)
+        {
+            /* non-fatal: the account exists; an admin can approve it under Admin */
         }
 
-        TempData["Notice"] = invite is not null
-            ? $"Account created! You've been added to {invite.InvitedByName}'s household. Sign in now."
-            : "Account created. Sign in and wait for administrator approval.";
+        TempData["Notice"] = $"Account created! You've been added to {invite.InvitedByName}'s household. Sign in now.";
         return RedirectToAction(nameof(Login));
     }
 
@@ -334,7 +387,9 @@ public sealed class AccountController(
     {
         var userId     = User.FindFirst(ClaimTypes.NameIdentifier)?.Value!;
         var budgetUser = await db.BudgetUsers.FindAsync(new object[] { userId }, ct).ConfigureAwait(false);
-        var householdId = budgetUser?.HouseholdId ?? userId;
+        // Invites create approved accounts, so only approved members may hand them out.
+        if (budgetUser is not { IsApproved: true }) return Forbid();
+        var householdId = budgetUser.HouseholdId ?? userId;
 
         var token = Convert.ToBase64String(RandomNumberGenerator.GetBytes(24))
             .Replace('+', '-').Replace('/', '_').TrimEnd('=');
@@ -576,6 +631,10 @@ public sealed class AccountController(
             new AuthenticationProperties { IsPersistent = true, ExpiresUtc = DateTimeOffset.UtcNow.AddHours(10) })
             .ConfigureAwait(false);
     }
+
+    /// <summary>Only same-site paths are allowed as a post-login destination; anything else goes home.</summary>
+    private string SafeReturnUrl(string? returnUrl) =>
+        !string.IsNullOrEmpty(returnUrl) && Url.IsLocalUrl(returnUrl) ? returnUrl : "/";
 
     private static (string adminUrl, string realm) SplitAuthority(string authority)
     {

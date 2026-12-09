@@ -1,3 +1,4 @@
+using System.IdentityModel.Tokens.Jwt;
 using System.Text;
 using System.Text.Json;
 using BudgetApp.Data;
@@ -13,7 +14,7 @@ namespace BudgetApp.Controllers.Api;
 
 // ── DTOs ──────────────────────────────────────────────────────────────────────
 
-public record TokenRequest(string Username, string Password);
+public record TokenRequest(string Username, string Password, string? Code = null);
 public record TokenResponse(string AccessToken, string RefreshToken, int ExpiresIn);
 public record RefreshRequest(string RefreshToken);
 
@@ -82,7 +83,8 @@ public sealed class BudgetApiController(
     ILogger<BudgetApiController> logger,
     LlmService llm,
     BudgetEtlService etl,
-    BudgetGoalService goals) : ControllerBase
+    BudgetGoalService goals,
+    TotpService totpService) : ControllerBase
 {
     // ── Auth ──────────────────────────────────────────────────────────────────
 
@@ -110,17 +112,80 @@ public sealed class BudgetApiController(
 
         if (!resp.IsSuccessStatusCode)
         {
-            logger.LogWarning("Mobile login failed for '{Username}': HTTP {Status} — {Body}",
-                req.Username, (int)resp.StatusCode, body);
+            logger.LogWarning("Mobile login failed for '{Username}': HTTP {Status}",
+                req.Username, (int)resp.StatusCode);
             return Unauthorized(new { error = "Invalid credentials" });
         }
 
-        logger.LogInformation("Mobile login succeeded for '{Username}'", req.Username);
         using var doc = JsonDocument.Parse(body);
+        var accessToken  = doc.RootElement.GetProperty("access_token").GetString()!;
+        var refreshToken = doc.RootElement.TryGetProperty("refresh_token", out var rt) ? rt.GetString() ?? "" : "";
+
+        // The password was right. Users with 2FA on must also send a valid authenticator code, and the
+        // Keycloak session behind these tokens is recorded so the API accepts only tokens from it.
+        var jwt  = new JwtSecurityTokenHandler().ReadJwtToken(accessToken);
+        var user = await db.BudgetUsers.AsNoTracking()
+            .FirstOrDefaultAsync(u => u.Id == jwt.Subject, ct).ConfigureAwait(false);
+        if (user is { TotpEnabled: true })
+        {
+            if (totpService.IsLockedOut(user.Id))
+            {
+                await EndKeycloakSessionAsync(refreshToken, ct).ConfigureAwait(false);
+                return StatusCode(StatusCodes.Status429TooManyRequests, new { error = "totp_locked" });
+            }
+            if (string.IsNullOrWhiteSpace(req.Code))
+            {
+                await EndKeycloakSessionAsync(refreshToken, ct).ConfigureAwait(false);
+                return Unauthorized(new { error = "totp_required" });
+            }
+            if (!totpService.Verify(user, req.Code))
+            {
+                logger.LogWarning("Mobile login for '{Username}': wrong 2FA code", req.Username);
+                await EndKeycloakSessionAsync(refreshToken, ct).ConfigureAwait(false);
+                return Unauthorized(new { error = "totp_invalid" });
+            }
+
+            var sid = jwt.Claims.FirstOrDefault(c => c.Type == "sid")?.Value;
+            if (string.IsNullOrEmpty(sid))
+            {
+                logger.LogError("Keycloak token has no 'sid' claim; cannot bind the 2FA check to the session");
+                await EndKeycloakSessionAsync(refreshToken, ct).ConfigureAwait(false);
+                return StatusCode(StatusCodes.Status502BadGateway, new { error = "Two-factor sign-in is unavailable." });
+            }
+            if (!await db.ApiTotpSessions.AnyAsync(s => s.Sid == sid, ct).ConfigureAwait(false))
+            {
+                db.ApiTotpSessions.Add(new ApiTotpSession { Sid = sid, UserId = user.Id, CreatedUtc = DateTime.UtcNow });
+                await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            }
+        }
+
+        logger.LogInformation("Mobile login succeeded for '{Username}'", req.Username);
         return Ok(new TokenResponse(
-            doc.RootElement.GetProperty("access_token").GetString()!,
-            doc.RootElement.TryGetProperty("refresh_token", out var rt) ? rt.GetString()! : "",
+            accessToken,
+            refreshToken,
             doc.RootElement.TryGetProperty("expires_in", out var ei) ? ei.GetInt32() : 3600));
+    }
+
+    /// <summary>Best-effort logout of a Keycloak session whose tokens we are not handing out.</summary>
+    private async Task EndKeycloakSessionAsync(string refreshToken, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(refreshToken)) return;
+        var kc = config.GetSection("Keycloak");
+        try
+        {
+            using var http = httpFactory.CreateClient();
+            using var resp = await http.PostAsync($"{kc["Authority"]}/protocol/openid-connect/logout",
+                new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    ["client_id"]     = kc["ClientId"]!,
+                    ["client_secret"] = kc["ClientSecret"]!,
+                    ["refresh_token"] = refreshToken
+                }), ct).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex)
+        {
+            logger.LogWarning(ex, "Could not end an unused Keycloak session");
+        }
     }
 
     [HttpPost("auth/refresh"), AllowAnonymous]
