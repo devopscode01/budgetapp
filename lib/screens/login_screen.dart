@@ -29,6 +29,9 @@ class LoginScreen extends StatefulWidget {
 class _LoginScreenState extends State<LoginScreen> {
   final _userCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
+  final _codeCtrl = TextEditingController();
+  /// Set once the password was accepted but a two-factor code is still needed.
+  (String, String)? _pendingCreds;
   bool _loading = false;
   bool _obscurePassword = true;
   String? _error;
@@ -62,6 +65,7 @@ class _LoginScreenState extends State<LoginScreen> {
   void dispose() {
     _userCtrl.dispose();
     _passCtrl.dispose();
+    _codeCtrl.dispose();
     super.dispose();
   }
 
@@ -81,8 +85,9 @@ class _LoginScreenState extends State<LoginScreen> {
 
   Future<void> _loginWithBiometrics() async {
     setState(() { _loading = true; _error = null; });
+    (String, String)? creds;
     try {
-      final creds = await widget.biometrics.authenticate();
+      creds = await widget.biometrics.authenticate();
       if (creds == null) {
         setState(() => _loading = false);
         return;
@@ -90,6 +95,8 @@ class _LoginScreenState extends State<LoginScreen> {
       final (username, password) = creds;
       await widget.auth.login(username, password);
       widget.onLogin();
+    } on TotpRequiredException catch (e) {
+      _askForCode(creds: creds!, error: e);
     } catch (e) {
       setState(() {
         _error = e.toString().replaceFirst('Exception: ', '');
@@ -98,22 +105,48 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
+  void _askForCode({required (String, String) creds, required TotpRequiredException error}) {
+    if (!mounted) return;
+    setState(() {
+      _pendingCreds = creds;
+      _codeCtrl.clear();
+      _error = error.wrongCode ? 'Invalid code. Try again.' : null;
+      _loading = false;
+    });
+  }
+
+  void _cancelCode() {
+    setState(() {
+      _pendingCreds = null;
+      _codeCtrl.clear();
+      _error = null;
+    });
+  }
+
   Future<void> _submit() async {
-    final u = _userCtrl.text.trim();
-    final p = _passCtrl.text;
+    final pending = _pendingCreds;
+    final u = pending?.$1 ?? _userCtrl.text.trim();
+    final p = pending?.$2 ?? _passCtrl.text;
+    final code = pending == null ? null : _codeCtrl.text.trim();
     if (u.isEmpty || p.isEmpty) {
       setState(() => _error = 'Enter username and password');
       return;
     }
+    if (code != null && code.length != 6) {
+      setState(() => _error = 'Enter the 6-digit code from your authenticator app');
+      return;
+    }
     setState(() { _loading = true; _error = null; });
     try {
-      await widget.auth.login(u, p);
+      await widget.auth.login(u, p, code: code);
       await _saveUsername(u);
       final alreadyEnabled = await widget.biometrics.isEnabled();
       if (_biometricAvailable && !alreadyEnabled && mounted) {
         await _offerBiometrics(u, p);
       }
       if (mounted) widget.onLogin();
+    } on TotpRequiredException catch (e) {
+      _askForCode(creds: (u, p), error: e);
     } catch (e) {
       setState(() {
         _error = e.toString().replaceFirst('Exception: ', '');
@@ -184,6 +217,48 @@ class _LoginScreenState extends State<LoginScreen> {
                 style: TextStyle(fontSize: 15, color: AppTheme.textSecondary),
               ),
               const SizedBox(height: 48),
+              if (_pendingCreds != null) ...[
+                const Text('Enter the 6-digit code from your authenticator app',
+                    style: TextStyle(color: AppTheme.textSecondary, fontSize: 14),
+                    textAlign: TextAlign.center),
+                const SizedBox(height: 12),
+                CupertinoTextField(
+                  controller: _codeCtrl,
+                  placeholder: '000000',
+                  autofocus: true,
+                  keyboardType: TextInputType.number,
+                  maxLength: 6,
+                  autofillHints: const [AutofillHints.oneTimeCode],
+                  textInputAction: TextInputAction.done,
+                  onSubmitted: (_) => _submit(),
+                  style: const TextStyle(color: AppTheme.textPrimary, fontSize: 20, letterSpacing: 6),
+                  placeholderStyle: const TextStyle(color: AppTheme.textSecondary, fontSize: 20, letterSpacing: 6),
+                  textAlign: TextAlign.center,
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: AppTheme.surface,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                ),
+                if (_error != null) ...[
+                  const SizedBox(height: 8),
+                  Text(_error!,
+                      style: const TextStyle(color: AppTheme.spend, fontSize: 13),
+                      textAlign: TextAlign.center),
+                ],
+                const SizedBox(height: 16),
+                CupertinoButton.filled(
+                  onPressed: _loading ? null : _submit,
+                  borderRadius: BorderRadius.circular(12),
+                  child: _loading
+                      ? const CupertinoActivityIndicator(color: CupertinoColors.white)
+                      : const Text('Verify', style: TextStyle(fontWeight: FontWeight.w600)),
+                ),
+                CupertinoButton(
+                  onPressed: _loading ? null : _cancelCode,
+                  child: const Text('Back to sign in', style: TextStyle(color: AppTheme.primary)),
+                ),
+              ] else ...[
               CupertinoTextField(
                 controller: _userCtrl,
                 placeholder: 'Username',
@@ -268,6 +343,7 @@ class _LoginScreenState extends State<LoginScreen> {
                     ],
                   ),
                 ),
+              ],
               ],
             ],
           ),

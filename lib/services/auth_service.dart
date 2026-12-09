@@ -7,13 +7,24 @@ const _keyAccess = 'access_token';
 const _keyRefresh = 'refresh_token';
 const _keyExpiry = 'token_expiry';
 
+/// The password was right, but this account has two-factor on: ask for the
+/// authenticator code and call [AuthService.login] again with it.
+class TotpRequiredException implements Exception {
+  final bool wrongCode;
+  const TotpRequiredException({this.wrongCode = false});
+  @override
+  String toString() => wrongCode
+      ? 'Exception: Invalid code. Try again.'
+      : 'Exception: Enter the 6-digit code from your authenticator app';
+}
+
 class AuthService {
   static const _storage = FlutterSecureStorage();
 
   final String baseUrl;
   AuthService(this.baseUrl);
 
-  Future<TokenResponse> login(String username, String password) async {
+  Future<TokenResponse> login(String username, String password, {String? code}) async {
     final url = '$baseUrl/api/auth/token';
     // ignore: avoid_print
     print('[Auth] POST $url  user=$username');
@@ -22,7 +33,11 @@ class AuthService {
       resp = await http.post(
         Uri.parse(url),
         headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'username': username.toLowerCase(), 'password': password}),
+        body: jsonEncode({
+          'username': username.toLowerCase(),
+          'password': password,
+          if (code != null && code.trim().isNotEmpty) 'code': code.trim(),
+        }),
       );
     } catch (e) {
       // ignore: avoid_print
@@ -30,12 +45,31 @@ class AuthService {
       throw Exception('Cannot reach server. Check your internet connection.');
     }
     // ignore: avoid_print
-    print('[Auth] Response ${resp.statusCode}: ${resp.body}');
-    if (resp.statusCode == 401) throw Exception('Incorrect username or password.');
+    print('[Auth] Response ${resp.statusCode}');
+    if (resp.statusCode == 401) {
+      final error = _errorCode(resp.body);
+      if (error == 'totp_required') throw const TotpRequiredException();
+      if (error == 'totp_invalid') {
+        throw const TotpRequiredException(wrongCode: true);
+      }
+      throw Exception('Incorrect username or password.');
+    }
+    if (resp.statusCode == 429) {
+      throw Exception('Too many wrong codes. Wait 15 minutes, then sign in again.');
+    }
     if (resp.statusCode != 200) throw Exception('Server error (${resp.statusCode}). Try again.');
     final data = TokenResponse.fromJson(jsonDecode(resp.body) as Map<String, dynamic>);
     await _save(data);
     return data;
+  }
+
+  static String? _errorCode(String body) {
+    try {
+      final data = jsonDecode(body);
+      return data is Map<String, dynamic> ? data['error'] as String? : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<String?> getValidAccessToken() async {
