@@ -33,6 +33,133 @@
 }
 
 <div class="row g-4">
+    @* Automatic daily bank sync (Plaid) *@
+    <div class="col-12">
+        <div class="card">
+            <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-2">
+                <div>
+                    <div class="section-title mb-0">Automatic Daily Bank Sync (Plaid)</div>
+                    <p class="mb-0" style="font-size:.8125rem;color:var(--tm)">
+                        Connect Chase, Bank of America, or other US banks to automatically import posted transactions every @Model.PlaidSyncIntervalHours hours.
+                        Duplicates against existing CSV/PDF imports are skipped automatically.
+                    </p>
+                </div>
+                @if (Model.PlaidConfigured)
+                {
+                    <div class="d-flex gap-2 flex-wrap">
+                        @if (Model.PlaidItems.Any())
+                        {
+                            <form method="post" asp-controller="Plaid" asp-action="SyncAll" class="d-inline">
+                                @Html.AntiForgeryToken()
+                                <input type="hidden" name="ym" value="@Model.MonthYm" />
+                                <button type="submit" class="btn btn-sm btn-outline-primary">Sync All Now</button>
+                            </form>
+                        }
+                        <button type="button" id="plaidConnectBtn" class="btn btn-sm btn-primary">
+                            + Connect Bank
+                        </button>
+                    </div>
+                }
+            </div>
+
+            <div id="plaidClientError" class="alert alert-danger d-none mt-2 mb-2" style="font-size:.8125rem"></div>
+
+            @if (!Model.PlaidConfigured)
+            {
+                <p class="mb-0 mt-2" style="font-size:.8125rem;color:var(--tm)">
+                    Plaid is not configured yet. Set <code>PLAID_CLIENT_ID</code>, <code>PLAID_SECRET</code>,
+                    and <code>PLAID_REDIRECT_URI</code> in your server <code>.env</code> file and restart the container.
+                </p>
+            }
+            else if (Model.PlaidItems.Any())
+            {
+                <div class="table-responsive mt-3">
+                    <table class="table budget-table table-sm mb-0 align-middle">
+                        <thead>
+                            <tr>
+                                <th>Bank</th>
+                                <th>Accounts</th>
+                                <th>Last Synced</th>
+                                <th>Status</th>
+                                <th class="text-end">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var item in Model.PlaidItems)
+                            {
+                                <tr>
+                                    <td class="fw-semibold">@item.InstitutionName</td>
+                                    <td style="font-size:.8rem;color:var(--tm)">
+                                        @(string.IsNullOrWhiteSpace(item.AccountsSummary) ? "Pending first sync" : item.AccountsSummary)
+                                    </td>
+                                    <td style="font-size:.8rem;white-space:nowrap">
+                                        @if (item.LastSyncedUtc.HasValue)
+                                        {
+                                            <span title="@item.LastSyncedUtc.Value.ToString("u")">@item.LastSyncedUtc.Value.ToLocalTime().ToString("MMM d, h:mm tt")</span>
+                                        }
+                                        else
+                                        {
+                                            <span class="text-muted">Never</span>
+                                        }
+                                    </td>
+                                    <td style="font-size:.8rem">
+                                        @if (item.NeedsReauth)
+                                        {
+                                            <span class="badge text-bg-warning">Reconnect required</span>
+                                        }
+                                        else if (!string.IsNullOrWhiteSpace(item.LastError))
+                                        {
+                                            <span class="text-danger" title="@item.LastError">Error: @item.LastError</span>
+                                        }
+                                        else
+                                        {
+                                            <span class="text-success">Active</span>
+                                            @if (item.LastSyncedUtc.HasValue)
+                                            {
+                                                <span style="color:var(--tm)"> (+@item.LastSyncAdded new)</span>
+                                            }
+                                        }
+                                    </td>
+                                    <td class="text-end" style="white-space:nowrap">
+                                        @if (item.NeedsReauth)
+                                        {
+                                            <button type="button" class="btn btn-sm btn-warning plaid-reconnect-btn" data-item-id="@item.Id">
+                                                Reconnect
+                                            </button>
+                                        }
+                                        else
+                                        {
+                                            <form method="post" asp-controller="Plaid" asp-action="SyncNow" class="d-inline">
+                                                @Html.AntiForgeryToken()
+                                                <input type="hidden" name="id" value="@item.Id" />
+                                                <input type="hidden" name="ym" value="@Model.MonthYm" />
+                                                <button type="submit" class="btn btn-sm btn-outline-primary">Sync</button>
+                                            </form>
+                                        }
+                                        <form method="post" asp-controller="Plaid" asp-action="Disconnect" class="d-inline ms-1"
+                                              onsubmit="return confirm('Disconnect @item.InstitutionName? Previously imported transactions will be kept.');">
+                                            @Html.AntiForgeryToken()
+                                            <input type="hidden" name="id" value="@item.Id" />
+                                            <input type="hidden" name="ym" value="@Model.MonthYm" />
+                                            <button type="submit" class="btn btn-sm btn-outline-danger">Disconnect</button>
+                                        </form>
+                                    </td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+            else
+            {
+                <p class="mb-0 mt-2" style="font-size:.8125rem;color:var(--tm)">
+                    No banks connected yet. Click <strong>+ Connect Bank</strong> to link Chase or Bank of America
+                    <span class="badge text-bg-secondary ms-1">@Model.PlaidEnvironment</span>
+                </p>
+            }
+        </div>
+    </div>
+
     @* Step 1: Upload *@
     <div class="col-md-6">
         <div class="card h-100">
@@ -220,3 +347,107 @@
         </div>
     </div>
 </div>
+
+@if (Model.PlaidConfigured)
+{
+    <form id="plaidCsrfForm" method="post" class="d-none">
+        @Html.AntiForgeryToken()
+    </form>
+    <script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js"></script>
+    <script>
+    (function () {
+        var errBox = document.getElementById('plaidClientError');
+        var csrf = document.querySelector('#plaidCsrfForm input[name="__RequestVerificationToken"]').value;
+
+        function showError(msg) {
+            errBox.textContent = msg;
+            errBox.classList.remove('d-none');
+        }
+
+        async function launchPlaidLink(updatePlaidItemId, btn) {
+            errBox.classList.add('d-none');
+            if (typeof Plaid === 'undefined') {
+                showError('Plaid Link script did not load. Please check your internet connection and reload.');
+                return;
+            }
+            var origText = btn ? btn.textContent : '';
+            if (btn) { btn.disabled = true; btn.textContent = 'Opening…'; }
+
+            try {
+                var tokenResp = await fetch('/Plaid/CreateLinkToken', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'RequestVerificationToken': csrf
+                    },
+                    body: JSON.stringify({ updatePlaidItemId: updatePlaidItemId || null })
+                });
+                var tokenData = await tokenResp.json();
+                if (!tokenResp.ok || !tokenData.linkToken) {
+                    showError((tokenData && tokenData.error) || 'Failed to initialize Plaid Link.');
+                    if (btn) { btn.disabled = false; btn.textContent = origText; }
+                    return;
+                }
+
+                sessionStorage.setItem('plaid_link_token', tokenData.linkToken);
+                if (updatePlaidItemId) sessionStorage.setItem('plaid_update_item_id', String(updatePlaidItemId));
+                else sessionStorage.removeItem('plaid_update_item_id');
+
+                var handler = Plaid.create({
+                    token: tokenData.linkToken,
+                    onSuccess: async function (publicToken, metadata) {
+                        if (btn) { btn.textContent = 'Syncing…'; }
+                        try {
+                            var exResp = await fetch('/Plaid/ExchangeToken', {
+                                method: 'POST',
+                                headers: {
+                                    'Content-Type': 'application/json',
+                                    'RequestVerificationToken': csrf
+                                },
+                                body: JSON.stringify({
+                                    publicToken: publicToken,
+                                    institutionId: metadata && metadata.institution ? metadata.institution.institution_id : null,
+                                    institutionName: metadata && metadata.institution ? metadata.institution.name : null,
+                                    updatePlaidItemId: updatePlaidItemId || null
+                                })
+                            });
+                            var exData = await exResp.json();
+                            sessionStorage.removeItem('plaid_link_token');
+                            sessionStorage.removeItem('plaid_update_item_id');
+                            if (!exResp.ok || !exData.ok) {
+                                showError((exData && exData.error) || 'Failed to save bank connection.');
+                                if (btn) { btn.disabled = false; btn.textContent = origText; }
+                                return;
+                            }
+                            window.location.href = exData.redirectUrl || '/Import';
+                        } catch (e) {
+                            showError('Network error saving bank connection: ' + e);
+                            if (btn) { btn.disabled = false; btn.textContent = origText; }
+                        }
+                    },
+                    onExit: function (err) {
+                        if (btn) { btn.disabled = false; btn.textContent = origText; }
+                        if (err) {
+                            showError(err.display_message || err.error_message || 'Plaid Link exited with an error.');
+                        }
+                    }
+                });
+                handler.open();
+            } catch (e) {
+                showError('Error starting Plaid Link: ' + e);
+                if (btn) { btn.disabled = false; btn.textContent = origText; }
+            }
+        }
+
+        var connectBtn = document.getElementById('plaidConnectBtn');
+        if (connectBtn) {
+            connectBtn.addEventListener('click', function () { launchPlaidLink(null, connectBtn); });
+        }
+        document.querySelectorAll('.plaid-reconnect-btn').forEach(function (b) {
+            b.addEventListener('click', function () {
+                launchPlaidLink(parseInt(b.getAttribute('data-item-id'), 10), b);
+            });
+        });
+    })();
+    </script>
+}

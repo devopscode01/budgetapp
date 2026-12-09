@@ -44,6 +44,10 @@ public sealed class ImportVm
     public string? EtlLog { get; init; }
     public IReadOnlyList<string> AvailableMonths { get; init; } = [];
     public IReadOnlyList<InboxFileRow> MonthFiles { get; init; } = [];
+    public bool PlaidConfigured { get; init; }
+    public string PlaidEnvironment { get; init; } = "production";
+    public int PlaidSyncIntervalHours { get; init; } = 24;
+    public IReadOnlyList<PlaidItem> PlaidItems { get; init; } = [];
 }
 
 public sealed class ManualVm

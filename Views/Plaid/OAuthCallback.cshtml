@@ -1,0 +1,89 @@
+@{
+    ViewData["Title"] = "Completing Bank Connection";
+}
+
+<div class="card mx-auto" style="max-width:480px;margin-top:3rem">
+    <div class="section-title">Completing Bank Connection</div>
+    <p id="plaidStatus" style="font-size:.875rem;color:var(--tm)" class="mb-3">
+        Finishing secure OAuth handshake with your bank…
+    </p>
+    <div id="plaidError" class="alert alert-danger d-none mb-3"></div>
+    <a asp-controller="Import" asp-action="Index" class="btn btn-sm btn-outline-secondary">← Back to Import</a>
+</div>
+
+<form id="plaidCsrfForm" method="post" class="d-none">
+    @Html.AntiForgeryToken()
+</form>
+
+<script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js"></script>
+<script>
+(function () {
+    var statusEl = document.getElementById('plaidStatus');
+    var errEl = document.getElementById('plaidError');
+    var csrf = document.querySelector('#plaidCsrfForm input[name="__RequestVerificationToken"]').value;
+
+    function showErr(msg) {
+        statusEl.textContent = 'Bank connection could not be completed.';
+        errEl.textContent = msg;
+        errEl.classList.remove('d-none');
+    }
+
+    var linkToken = sessionStorage.getItem('plaid_link_token');
+    var updateIdRaw = sessionStorage.getItem('plaid_update_item_id');
+    var updateId = updateIdRaw ? parseInt(updateIdRaw, 10) : null;
+
+    if (!linkToken) {
+        showErr('Missing Plaid session state. Please return to Import and click Connect Bank again.');
+        return;
+    }
+
+    if (typeof Plaid === 'undefined') {
+        showErr('Plaid Link script failed to load. Check your connection and try again.');
+        return;
+    }
+
+    var handler = Plaid.create({
+        token: linkToken,
+        receivedRedirectUri: window.location.href,
+        onSuccess: async function (publicToken, metadata) {
+            statusEl.textContent = 'Bank authenticated! Importing recent transactions…';
+            try {
+                var resp = await fetch('/Plaid/ExchangeToken', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'RequestVerificationToken': csrf
+                    },
+                    body: JSON.stringify({
+                        publicToken: publicToken,
+                        institutionId: metadata && metadata.institution ? metadata.institution.institution_id : null,
+                        institutionName: metadata && metadata.institution ? metadata.institution.name : null,
+                        updatePlaidItemId: updateId
+                    })
+                });
+                var data = await resp.json();
+                sessionStorage.removeItem('plaid_link_token');
+                sessionStorage.removeItem('plaid_update_item_id');
+                if (!resp.ok || !data.ok) {
+                    showErr((data && data.error) || 'Failed to save bank connection.');
+                    return;
+                }
+                window.location.href = data.redirectUrl || '/Import';
+            } catch (e) {
+                showErr('Network error while saving bank connection: ' + e);
+            }
+        },
+        onExit: function (err) {
+            sessionStorage.removeItem('plaid_link_token');
+            sessionStorage.removeItem('plaid_update_item_id');
+            if (err) {
+                showErr(err.display_message || err.error_message || 'Plaid Link exited with an error.');
+            } else {
+                window.location.href = '/Import';
+            }
+        }
+    });
+
+    handler.open();
+})();
+</script>

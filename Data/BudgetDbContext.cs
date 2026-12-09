@@ -19,6 +19,7 @@ public sealed class BudgetDbContext(DbContextOptions<BudgetDbContext> options) :
     public DbSet<ReportToken> ReportTokens => Set<ReportToken>();
     public DbSet<BudgetGoal> BudgetGoals => Set<BudgetGoal>();
     public DbSet<ApiTotpSession> ApiTotpSessions => Set<ApiTotpSession>();
+    public DbSet<PlaidItem> PlaidItems => Set<PlaidItem>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -31,6 +32,8 @@ public sealed class BudgetDbContext(DbContextOptions<BudgetDbContext> options) :
             e.Property(x => x.Description).HasMaxLength(512);
             e.Property(x => x.SourceFileName).HasMaxLength(260);
             e.Property(x => x.DedupeHash).HasMaxLength(64);
+            e.Property(x => x.PlaidTransactionId).HasMaxLength(128);
+            e.HasIndex(x => x.PlaidTransactionId);
             e.Property(x => x.Amount).HasPrecision(18, 2);
         });
 
@@ -149,6 +152,20 @@ public sealed class BudgetDbContext(DbContextOptions<BudgetDbContext> options) :
             e.HasIndex(x => x.UserId);
             e.Property(x => x.UserId).HasMaxLength(128);
             e.Property(x => x.SharedByName).HasMaxLength(256);
+        });
+
+        modelBuilder.Entity<PlaidItem>(e =>
+        {
+            e.HasIndex(x => x.ItemId).IsUnique();
+            e.HasIndex(x => x.UserId);
+            e.Property(x => x.UserId).HasMaxLength(128);
+            e.Property(x => x.ItemId).HasMaxLength(128);
+            e.Property(x => x.InstitutionId).HasMaxLength(64);
+            e.Property(x => x.InstitutionName).HasMaxLength(200);
+            e.Property(x => x.AccountsSummary).HasMaxLength(500);
+            e.Property(x => x.ProtectedAccessToken).HasMaxLength(2048);
+            e.Property(x => x.Cursor).HasMaxLength(1024);
+            e.Property(x => x.LastError).HasMaxLength(1000);
         });
     }
 
@@ -336,6 +353,33 @@ public sealed class BudgetDbContext(DbContextOptions<BudgetDbContext> options) :
             );
             """, cancellationToken: ct).ConfigureAwait(false);
 
+        // PlaidItems table (encrypted bank connections for daily sync)
+        await Database.ExecuteSqlRawAsync(
+            """
+            CREATE TABLE IF NOT EXISTS "PlaidItems" (
+                "Id" INTEGER NOT NULL CONSTRAINT "PK_PlaidItems" PRIMARY KEY AUTOINCREMENT,
+                "UserId" TEXT NOT NULL DEFAULT '',
+                "ItemId" TEXT NOT NULL DEFAULT '',
+                "InstitutionId" TEXT NOT NULL DEFAULT '',
+                "InstitutionName" TEXT NOT NULL DEFAULT '',
+                "AccountsSummary" TEXT NOT NULL DEFAULT '',
+                "ProtectedAccessToken" TEXT NOT NULL DEFAULT '',
+                "Cursor" TEXT NULL,
+                "ConnectedUtc" TEXT NOT NULL DEFAULT '',
+                "LastSyncedUtc" TEXT NULL,
+                "LastSyncAdded" INTEGER NOT NULL DEFAULT 0,
+                "LastSyncSkipped" INTEGER NOT NULL DEFAULT 0,
+                "LastError" TEXT NULL,
+                "NeedsReauth" INTEGER NOT NULL DEFAULT 0
+            );
+            """, cancellationToken: ct).ConfigureAwait(false);
+        await Database.ExecuteSqlRawAsync(
+            """CREATE UNIQUE INDEX IF NOT EXISTS "IX_PlaidItems_ItemId" ON "PlaidItems" ("ItemId");""",
+            cancellationToken: ct).ConfigureAwait(false);
+        await Database.ExecuteSqlRawAsync(
+            """CREATE INDEX IF NOT EXISTS "IX_PlaidItems_UserId" ON "PlaidItems" ("UserId");""",
+            cancellationToken: ct).ConfigureAwait(false);
+
         foreach (var sql in new[]
         {
             "ALTER TABLE \"ParsedTransactions\" ADD COLUMN \"UserId\" TEXT NOT NULL DEFAULT ''",
@@ -352,6 +396,7 @@ public sealed class BudgetDbContext(DbContextOptions<BudgetDbContext> options) :
             "ALTER TABLE \"ParsedTransactions\" ADD COLUMN \"Notes\" TEXT NULL",
             "ALTER TABLE \"ParsedTransactions\" ADD COLUMN \"IsSplit\" INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE \"ParsedTransactions\" ADD COLUMN \"SplitFromId\" INTEGER NULL",
+            "ALTER TABLE \"ParsedTransactions\" ADD COLUMN \"PlaidTransactionId\" TEXT NULL",
             "ALTER TABLE \"BudgetGoals\" ADD COLUMN \"Month\" TEXT NOT NULL DEFAULT ''",
         })
         {
@@ -382,5 +427,9 @@ public sealed class BudgetDbContext(DbContextOptions<BudgetDbContext> options) :
             ON "BudgetGoals" ("UserId", "Category", "Month");
             """, cancellationToken: ct).ConfigureAwait(false); }
         catch (Microsoft.Data.Sqlite.SqliteException) { /* defensive: dedup above should prevent this */ }
+
+        await Database.ExecuteSqlRawAsync(
+            """CREATE INDEX IF NOT EXISTS "IX_ParsedTransactions_PlaidTransactionId" ON "ParsedTransactions" ("PlaidTransactionId");""",
+            cancellationToken: ct).ConfigureAwait(false);
     }
 }

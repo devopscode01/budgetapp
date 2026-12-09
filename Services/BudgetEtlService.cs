@@ -621,6 +621,197 @@ public sealed class BudgetEtlService(
         return (inserted, skipped);
     }
 
+    public sealed record PlaidSyncRecord(
+        string TransactionId,
+        DateOnly Date,
+        string Description,
+        string? MerchantName,
+        decimal PlaidAmount,
+        bool IsCard,
+        string AccountLabel,
+        string? PersonalFinancePrimary,
+        string? PersonalFinanceDetailed);
+
+    public sealed record PlaidSyncBatchResult(int Inserted, int Updated, int Removed, int Skipped);
+
+    /// <summary>
+    /// Persists a batch of posted transactions from Plaid /transactions/sync using the same normalization,
+    /// cross-source deduplication, category learning, and bill auto-matching as CSV/PDF imports.
+    /// </summary>
+    public async Task<PlaidSyncBatchResult> ApplyPlaidSyncBatchAsync(
+        IReadOnlyList<PlaidSyncRecord> upserts,
+        IReadOnlyList<string> removedIds,
+        string institutionName,
+        string userId,
+        CancellationToken ct)
+    {
+        var inserted = 0;
+        var updated = 0;
+        var removed = 0;
+        var skipped = 0;
+
+        var userCats = await db.UserCategories
+            .Where(c => c.UserId == userId && c.Keywords != "")
+            .AsNoTracking()
+            .ToListAsync(ct).ConfigureAwait(false);
+
+        var pendingHashes = new HashSet<string>(StringComparer.Ordinal);
+        var insertedThisRun = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var occurrences = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var rec in upserts)
+        {
+            ct.ThrowIfCancellationRequested();
+            var moneyOut = rec.PlaidAmount; // Plaid convention: positive = money out, negative = money in
+            if (moneyOut == 0) continue;
+
+            if (rec.IsCard && moneyOut < 0 &&
+                (ExpenseClassifier.IsCardPaymentReceived(rec.Description) ||
+                 string.Equals(rec.PersonalFinanceDetailed, "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT", StringComparison.OrdinalIgnoreCase)))
+            {
+                skipped++;
+                continue;
+            }
+
+            var bankDeposit = !rec.IsCard && moneyOut < 0;
+            var refund      = rec.IsCard && moneyOut < 0;
+            var amount      = refund ? moneyOut : Math.Abs(moneyOut);
+            var source      = rec.IsCard ? StatementSource.PlaidCard : StatementSource.PlaidBank;
+            var clampedDesc = ClampForParsedDescription(rec.Description);
+            var descPrefix  = DescDedupePrefix(clampedDesc);
+            var likePattern = descPrefix.Replace("%", @"\%") + "%";
+            var sourceLabel = ClampForSourceFileName(
+                string.IsNullOrWhiteSpace(rec.AccountLabel)
+                    ? $"plaid:{institutionName}"
+                    : $"plaid:{institutionName} - {rec.AccountLabel}");
+
+            var cleanAlias = !string.IsNullOrWhiteSpace(rec.MerchantName) &&
+                             !string.Equals(rec.MerchantName.Trim(), clampedDesc.Trim(), StringComparison.OrdinalIgnoreCase)
+                ? ClampForParsedDescription(rec.MerchantName.Trim())
+                : null;
+
+            // 1. Existing Plaid-imported row (modified update)
+            var existing = await db.ParsedTransactions
+                .FirstOrDefaultAsync(t => t.UserId == userId && t.PlaidTransactionId == rec.TransactionId, ct)
+                .ConfigureAwait(false);
+
+            if (existing is not null)
+            {
+                existing.PostedDate = rec.Date;
+                existing.Description = clampedDesc;
+                existing.Amount = amount;
+                existing.Source = source;
+                existing.SourceFileName = sourceLabel;
+                if (existing.Alias is null && cleanAlias is not null)
+                    existing.Alias = cleanAlias;
+                if (!existing.CategoryOverridden)
+                {
+                    existing.Category = await CategorizePlaidAsync(
+                        rec, likePattern, amount, source, bankDeposit, userId, userCats, ct).ConfigureAwait(false);
+                }
+                updated++;
+                continue;
+            }
+
+            // 2. Cross-source dedup so connecting Plaid doesn't duplicate previously uploaded CSV/PDF rows
+            var contentKey = $"{rec.Date:O}|{amount.ToString(CultureInfo.InvariantCulture)}|{descPrefix}|{userId}";
+            var occurrence = occurrences[contentKey] = occurrences.GetValueOrDefault(contentKey) + 1;
+            var alreadyHeld = await db.ParsedTransactions.CountAsync(t =>
+                    t.UserId == userId &&
+                    t.PostedDate == rec.Date &&
+                    t.Amount == amount &&
+                    (t.Description == clampedDesc || EF.Functions.Like(t.Description, likePattern)), ct)
+                .ConfigureAwait(false) + insertedThisRun.GetValueOrDefault(contentKey);
+
+            var hash = ExpenseClassifier.ComputeDedupeHash(
+                rec.Date, amount, rec.Description, $"plaid:{rec.TransactionId}", userId);
+
+            if (occurrence <= alreadyHeld ||
+                pendingHashes.Contains(hash) ||
+                await db.ParsedTransactions.AnyAsync(t => t.DedupeHash == hash, ct).ConfigureAwait(false))
+            {
+                skipped++;
+                continue;
+            }
+
+            var cat = await CategorizePlaidAsync(
+                rec, likePattern, amount, source, bankDeposit, userId, userCats, ct).ConfigureAwait(false);
+
+            db.ParsedTransactions.Add(new ParsedTransaction
+            {
+                UserId = userId,
+                PostedDate = rec.Date,
+                Description = clampedDesc,
+                Alias = cleanAlias,
+                Amount = amount,
+                Category = cat,
+                Source = source,
+                SourceFileName = sourceLabel,
+                DedupeHash = hash,
+                PlaidTransactionId = rec.TransactionId,
+                CategoryOverridden = false
+            });
+            pendingHashes.Add(hash);
+            insertedThisRun[contentKey] = insertedThisRun.GetValueOrDefault(contentKey) + 1;
+            inserted++;
+        }
+
+        if (removedIds.Count > 0)
+        {
+            var idSet = removedIds.Distinct(StringComparer.Ordinal).ToList();
+            var toRemove = await db.ParsedTransactions
+                .Where(t => t.UserId == userId && t.PlaidTransactionId != null && idSet.Contains(t.PlaidTransactionId) && !t.IsSplit)
+                .ToListAsync(ct).ConfigureAwait(false);
+            if (toRemove.Count > 0)
+            {
+                db.ParsedTransactions.RemoveRange(toRemove);
+                removed = toRemove.Count;
+            }
+        }
+
+        if (inserted > 0)
+            await AutoMatchBillsAsync(userId, new StringBuilder(), ct).ConfigureAwait(false);
+
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+        return new PlaidSyncBatchResult(inserted, updated, removed, skipped);
+    }
+
+    private async Task<ExpenseCategory> CategorizePlaidAsync(
+        PlaidSyncRecord rec, string likePattern, decimal amount, StatementSource source, bool bankDeposit,
+        string userId, IReadOnlyList<UserCategory> userCats, CancellationToken ct)
+    {
+        var cat = await CategorizeAsync(rec.Description, likePattern, amount, source, bankDeposit, userId, userCats, ct)
+            .ConfigureAwait(false);
+        if (cat != ExpenseCategory.Uncategorized)
+            return cat;
+
+        return MapPlaidPersonalFinanceCategory(rec.PersonalFinancePrimary, rec.PersonalFinanceDetailed);
+    }
+
+    private static ExpenseCategory MapPlaidPersonalFinanceCategory(string? primary, string? detailed)
+    {
+        if (string.IsNullOrWhiteSpace(primary) && string.IsNullOrWhiteSpace(detailed))
+            return ExpenseCategory.Uncategorized;
+
+        var d = (detailed ?? "").ToUpperInvariant();
+        if (d == "FOOD_AND_DRINK_GROCERIES") return ExpenseCategory.Groceries;
+        if (d == "RENT_AND_UTILITIES_WATER") return ExpenseCategory.Water;
+        if (d is "RENT_AND_UTILITIES_GAS_AND_ELECTRICITY" or "RENT_AND_UTILITIES_INTERNET_AND_CABLE" or "RENT_AND_UTILITIES_TELEPHONE")
+            return ExpenseCategory.Utilities;
+        if (d == "LOAN_PAYMENTS_MORTGAGE_PAYMENT") return ExpenseCategory.Mortgage;
+        if (d == "GENERAL_SERVICES_INSURANCE") return ExpenseCategory.Insurance;
+        if (d is "TRANSFER_IN_ACCOUNT_TRANSFER" or "TRANSFER_OUT_ACCOUNT_TRANSFER" or "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT")
+            return ExpenseCategory.Transfer;
+
+        return (primary ?? "").ToUpperInvariant() switch
+        {
+            "FOOD_AND_DRINK" => ExpenseCategory.Dining,
+            "TRANSPORTATION" => ExpenseCategory.Transport,
+            "MEDICAL"        => ExpenseCategory.Healthcare,
+            _                => ExpenseCategory.Uncategorized
+        };
+    }
+
     /// <summary>Parses a folder name like "may_2026" into the first day of that month. Returns null if unrecognised.</summary>
     private static DateOnly? TryParseMonthFromFolderName(string folderName)
     {

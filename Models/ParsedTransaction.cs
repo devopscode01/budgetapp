@@ -36,4 +36,7 @@ public sealed class ParsedTransaction
 
     /// <summary>For split child rows: the Id of the parent transaction this was split from.</summary>
     public int? SplitFromId { get; set; }
+
+    /// <summary>Plaid transaction_id when imported via Plaid /transactions/sync (null for statement/CSV/OCR imports).</summary>
+    public string? PlaidTransactionId { get; set; }
 }

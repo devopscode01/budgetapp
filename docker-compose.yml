@@ -18,6 +18,12 @@ services:
       # (create once: docker network create ollama-shared). It already has qwen2.5:7b.
       Chat__OllamaUrl: ${CHAT_OLLAMA_URL:-http://foryounotes-ollama:11434}
       Chat__Model: ${CHAT_MODEL:-qwen2.5:7b}
+      # Plaid automatic daily bank sync (set PLAID_CLIENT_ID / PLAID_SECRET in .env)
+      Plaid__ClientId: ${PLAID_CLIENT_ID:-}
+      Plaid__Secret: ${PLAID_SECRET:-}
+      Plaid__SecretFile: ${PLAID_SECRET_FILE:-}
+      Plaid__Environment: ${PLAID_ENV:-production}
+      Plaid__RedirectUri: ${PLAID_REDIRECT_URI:-}
     volumes:
       - ./Data:/app/Data
     networks:

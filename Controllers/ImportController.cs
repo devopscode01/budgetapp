@@ -9,7 +9,7 @@ using Microsoft.EntityFrameworkCore;
 namespace BudgetApp.Controllers;
 
 [Authorize]
-public sealed class ImportController(BudgetEtlService etl, SpendingService spending, CurrentUserService currentUser, BudgetDbContext db, LlmService llm) : Controller
+public sealed class ImportController(BudgetEtlService etl, SpendingService spending, CurrentUserService currentUser, BudgetDbContext db, LlmService llm, PlaidService plaid) : Controller
 {
     [HttpGet]
     public async Task<IActionResult> Index(string? ym, CancellationToken ct)
@@ -210,17 +210,26 @@ public sealed class ImportController(BudgetEtlService etl, SpendingService spend
         var available    = await spending.GetAvailableMonthsAsync(householdIds, ct).ConfigureAwait(false);
         var month        = MonthHelper.ParseMonth(ym);
         var monthFolder  = MonthInboxFolderFactory.MonthFolderName(month);
+        var plaidItems   = await db.PlaidItems
+            .Where(x => x.UserId == currentUser.UserId)
+            .OrderBy(x => x.InstitutionName)
+            .AsNoTracking()
+            .ToListAsync(ct).ConfigureAwait(false);
         return new ImportVm
         {
-            MonthYm             = MonthHelper.FormatYm(month),
-            Inbox               = etl.GetInboxOverview(),
-            ResultMessage       = msg,
-            ResultSuccess       = success,
+            MonthYm              = MonthHelper.FormatYm(month),
+            Inbox                = etl.GetInboxOverview(),
+            ResultMessage        = msg,
+            ResultSuccess        = success,
             TransactionsImported = imported,
-            TransactionsSkipped = skipped,
-            EtlLog              = etlLog,
-            AvailableMonths     = available,
-            MonthFiles          = etl.GetFilesInFolder(monthFolder)
+            TransactionsSkipped  = skipped,
+            EtlLog               = etlLog,
+            AvailableMonths      = available,
+            MonthFiles           = etl.GetFilesInFolder(monthFolder),
+            PlaidConfigured      = plaid.IsConfigured,
+            PlaidEnvironment     = plaid.Environment,
+            PlaidSyncIntervalHours = plaid.SyncIntervalHours,
+            PlaidItems           = plaidItems
         };
     }
 }

@@ -50,6 +50,10 @@ builder.Services.Configure<ChatOptions>(builder.Configuration.GetSection(ChatOpt
 builder.Services.AddScoped<ChatService>();
 builder.Services.AddSingleton<ChatJobs>();
 builder.Services.AddHttpClient();
+builder.Services.Configure<PlaidOptions>(builder.Configuration.GetSection(PlaidOptions.SectionName));
+builder.Services.AddHttpClient("Plaid", c => c.Timeout = TimeSpan.FromSeconds(30));
+builder.Services.AddScoped<PlaidService>();
+builder.Services.AddHostedService<PlaidSyncBackgroundService>();
 
 // Persist data protection keys to the Data volume so cookies survive container restarts
 var keysDir = Path.Combine(
