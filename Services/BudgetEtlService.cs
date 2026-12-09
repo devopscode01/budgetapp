@@ -476,6 +476,12 @@ public sealed class BudgetEtlService(
             .AsNoTracking()
             .ToListAsync(ct).ConfigureAwait(false);
 
+        var merchantRules = await db.MerchantRules
+            .Where(r => r.UserId == userId && r.Keyword != "")
+            .OrderByDescending(r => r.Keyword.Length)
+            .AsNoTracking()
+            .ToListAsync(ct).ConfigureAwait(false);
+
         foreach (var line in lines)
         {
             var moneyOut = isCard ? line.SignedAmount : -line.SignedAmount;
@@ -512,14 +518,20 @@ public sealed class BudgetEtlService(
                 continue;
             }
 
-            var cat = await CategorizeAsync(line.Description, likePattern, amount, source, bankDeposit, userId, userCats, ct)
-                .ConfigureAwait(false);
+            var matchedRule = merchantRules.FirstOrDefault(r =>
+                clampedDesc.Contains(r.Keyword.Trim(), StringComparison.OrdinalIgnoreCase));
+
+            var cat = matchedRule is not null
+                ? (ExpenseCategory)matchedRule.Category
+                : await CategorizeAsync(line.Description, likePattern, amount, source, bankDeposit, userId, userCats, ct)
+                    .ConfigureAwait(false);
 
             db.ParsedTransactions.Add(new ParsedTransaction
             {
                 UserId = userId,
                 PostedDate = line.Date,
                 Description = clampedDesc,
+                Alias = !string.IsNullOrWhiteSpace(matchedRule?.Alias) ? matchedRule.Alias.Trim() : null,
                 Amount = amount,
                 Category = cat,
                 Source = source,
@@ -655,6 +667,12 @@ public sealed class BudgetEtlService(
             .AsNoTracking()
             .ToListAsync(ct).ConfigureAwait(false);
 
+        var merchantRules = await db.MerchantRules
+            .Where(r => r.UserId == userId && r.Keyword != "")
+            .OrderByDescending(r => r.Keyword.Length)
+            .AsNoTracking()
+            .ToListAsync(ct).ConfigureAwait(false);
+
         var pendingHashes = new HashSet<string>(StringComparer.Ordinal);
         var insertedThisRun = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var occurrences = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -685,10 +703,15 @@ public sealed class BudgetEtlService(
                     ? $"plaid:{institutionName}"
                     : $"plaid:{institutionName} - {rec.AccountLabel}");
 
-            var cleanAlias = !string.IsNullOrWhiteSpace(rec.MerchantName) &&
-                             !string.Equals(rec.MerchantName.Trim(), clampedDesc.Trim(), StringComparison.OrdinalIgnoreCase)
-                ? ClampForParsedDescription(rec.MerchantName.Trim())
-                : null;
+            var matchedRule = merchantRules.FirstOrDefault(r =>
+                clampedDesc.Contains(r.Keyword.Trim(), StringComparison.OrdinalIgnoreCase));
+
+            var cleanAlias = !string.IsNullOrWhiteSpace(matchedRule?.Alias)
+                ? ClampForParsedDescription(matchedRule.Alias.Trim())
+                : !string.IsNullOrWhiteSpace(rec.MerchantName) &&
+                  !string.Equals(rec.MerchantName.Trim(), clampedDesc.Trim(), StringComparison.OrdinalIgnoreCase)
+                    ? ClampForParsedDescription(rec.MerchantName.Trim())
+                    : null;
 
             // 1. Existing Plaid-imported row (modified update)
             var existing = await db.ParsedTransactions
@@ -734,8 +757,10 @@ public sealed class BudgetEtlService(
                 continue;
             }
 
-            var cat = await CategorizePlaidAsync(
-                rec, likePattern, amount, source, bankDeposit, userId, userCats, ct).ConfigureAwait(false);
+            var cat = matchedRule is not null
+                ? (ExpenseCategory)matchedRule.Category
+                : await CategorizePlaidAsync(
+                    rec, likePattern, amount, source, bankDeposit, userId, userCats, ct).ConfigureAwait(false);
 
             db.ParsedTransactions.Add(new ParsedTransaction
             {
@@ -800,6 +825,7 @@ public sealed class BudgetEtlService(
             return ExpenseCategory.Utilities;
         if (d == "LOAN_PAYMENTS_MORTGAGE_PAYMENT") return ExpenseCategory.Mortgage;
         if (d == "GENERAL_SERVICES_INSURANCE") return ExpenseCategory.Insurance;
+        if (d == "TRANSFER_OUT_INVESTMENT_AND_RETIREMENT_FUNDS") return ExpenseCategory.Investments;
         if (d is "TRANSFER_IN_ACCOUNT_TRANSFER" or "TRANSFER_OUT_ACCOUNT_TRANSFER" or "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT")
             return ExpenseCategory.Transfer;
 

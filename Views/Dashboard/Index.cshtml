@@ -3,22 +3,38 @@
 @{
     ViewData["Title"] = "Dashboard";
     ViewData["MonthYm"] = Model.MonthYm;
+    var userCategories = ViewBag.UserCategories as List<BudgetApp.Models.UserCategory> ?? new();
 
-    string CatColor(ExpenseCategory c) => c switch {
-        ExpenseCategory.Mortgage      => "#5B6EF7",
-        ExpenseCategory.Utilities     => "#14B8A6",
-        ExpenseCategory.Water         => "#06B6D4",
-        ExpenseCategory.Groceries     => "#10B981",
-        ExpenseCategory.Dining        => "#F97316",
-        ExpenseCategory.Insurance     => "#F59E0B",
-        ExpenseCategory.Transport     => "#8B5CF6",
-        ExpenseCategory.Subscriptions => "#6366F1",
-        ExpenseCategory.Healthcare    => "#EF4444",
-        ExpenseCategory.Savings       => "#059669",
-        ExpenseCategory.Other         => "#64748B",
-        _                             => "#94A3B8"
-    };
-    string CatLabel(ExpenseCategory c) => c == ExpenseCategory.Uncategorized ? "Other" : c.ToString();
+    string CatColor(ExpenseCategory c) {
+        var id = (int)c;
+        if (id >= 100) {
+            var uc = userCategories.FirstOrDefault(x => x.Id == id);
+            return uc?.Color ?? "#94A3B8";
+        }
+        return c switch {
+            ExpenseCategory.Mortgage      => "#5B6EF7",
+            ExpenseCategory.Utilities     => "#14B8A6",
+            ExpenseCategory.Water         => "#06B6D4",
+            ExpenseCategory.Groceries     => "#10B981",
+            ExpenseCategory.Dining        => "#F97316",
+            ExpenseCategory.Insurance     => "#F59E0B",
+            ExpenseCategory.Transport     => "#8B5CF6",
+            ExpenseCategory.Subscriptions => "#6366F1",
+            ExpenseCategory.Healthcare    => "#EF4444",
+            ExpenseCategory.Savings       => "#059669",
+            ExpenseCategory.Investments   => "#0EA5E9",
+            ExpenseCategory.Other         => "#64748B",
+            _                             => "#94A3B8"
+        };
+    }
+    string CatLabel(ExpenseCategory c) {
+        var id = (int)c;
+        if (id >= 100) {
+            var uc = userCategories.FirstOrDefault(x => x.Id == id);
+            return uc?.Name ?? $"Category #{id}";
+        }
+        return c == ExpenseCategory.Uncategorized ? "Other" : c.ToString();
+    }
 
     var income   = Model.Current.TotalIncome;
     var spent    = Model.Current.TotalSpend;
@@ -525,7 +541,7 @@ else if (income == 0 && !Model.Current.Transactions.Any() && !Model.Current.Manu
                         var priceHike = sub.PreviousAmount.HasValue && sub.MonthlyAmount - sub.PreviousAmount.Value >= 1m
                             ? sub.MonthlyAmount - sub.PreviousAmount.Value
                             : (decimal?)null;
-                        <a asp-controller="Spending" asp-action="Index" asp-route-q="@sub.SearchQuery"
+                        <a asp-controller="Spending" asp-action="Search" asp-route-q="@sub.SearchQuery" asp-route-ym="@Model.MonthYm"
                            class="dash-sub-row" title="Inspect all charges from @sub.Name">
                             <div class="sub-icon">@initials</div>
                             <div style="min-width:0;flex:1">

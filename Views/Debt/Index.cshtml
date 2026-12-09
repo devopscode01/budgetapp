@@ -2,6 +2,7 @@
 @using BudgetApp.Models
 @{
     ViewData["Title"] = "Debts";
+    var msg = TempData["DebtMsg"] as string;
     string TypeClass(DebtType t) => t switch {
         DebtType.CreditCard   => "credit",
         DebtType.AutoLoan     => "auto",
@@ -20,10 +21,18 @@
 <div class="d-flex align-items-center justify-content-between mb-4 flex-wrap gap-2">
     <div>
         <h4 class="fw-bold mb-0" style="letter-spacing:-.02em">Debt Tracker</h4>
-        <p class="mb-0" style="font-size:.8125rem;color:var(--tm)">Track balances and minimum payments</p>
+        <p class="mb-0" style="font-size:.8125rem;color:var(--tm)">Track balances, log payments, and edit active or paid-off debts</p>
     </div>
     <button class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#addDebtModal">+ Add Debt</button>
 </div>
+
+@if (!string.IsNullOrWhiteSpace(msg))
+{
+    <div class="alert alert-success alert-dismissible fade show mb-4" role="alert" style="font-size:.875rem">
+        @msg
+        <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+    </div>
+}
 
 @* ── Summary cards ────────────────────────────── *@
 <div class="row g-3 mb-4">
@@ -56,9 +65,9 @@
 @* ── Active debts ─────────────────────────────── *@
 @if (!Model.ActiveDebts.Any())
 {
-    <div class="card text-center py-5">
+    <div class="card text-center py-5 mb-4">
         <p style="color:var(--tm)" class="mb-2">No active debts tracked.</p>
-        <button class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#addDebtModal">
+        <button class="btn btn-primary btn-sm mx-auto" data-bs-toggle="modal" data-bs-target="#addDebtModal">
             + Add your first debt
         </button>
     </div>
@@ -69,7 +78,7 @@ else
         @foreach (var d in Model.ActiveDebts)
         {
             <div class="col-md-6 col-lg-4">
-                <div class="debt-card @TypeClass(d.Type)">
+                <div class="debt-card @TypeClass(d.Type) h-100 d-flex flex-column">
                     <div class="d-flex justify-content-between align-items-start mb-2">
                         <div>
                             <div class="fw-semibold" style="color:var(--t1)">@d.CreditorName</div>
@@ -80,43 +89,13 @@ else
                                 }
                             </small>
                         </div>
-                        <div class="dropdown">
-                            <button class="btn btn-link btn-sm p-0" style="color:var(--tm);font-size:1.1rem"
-                                    data-bs-toggle="dropdown" aria-expanded="false">&#8942;</button>
-                            <ul class="dropdown-menu dropdown-menu-end">
-                                <li>
-                                    <button class="dropdown-item" data-bs-toggle="modal"
-                                            data-bs-target="#updateDebtModal"
-                                            data-id="@d.Id"
-                                            data-balance="@d.Balance"
-                                            data-min="@d.MinimumPayment"
-                                            data-rate="@d.InterestRate"
-                                            data-due="@(d.DueDate?.ToString("yyyy-MM-dd") ?? "")"
-                                            data-notes="@d.Notes">
-                                        Update balance
-                                    </button>
-                                </li>
-                                <li>
-                                    <form method="post" asp-action="MarkPaid" class="d-inline">
-                                        @Html.AntiForgeryToken()
-                                        <input type="hidden" name="id" value="@d.Id" />
-                                        <button type="submit" class="dropdown-item text-success"
-                                                onclick="return confirm('Mark @d.CreditorName as paid off?')">
-                                            Mark as paid off
-                                        </button>
-                                    </form>
-                                </li>
-                                <li><hr class="dropdown-divider" /></li>
-                                <li>
-                                    <form method="post" asp-action="Delete" class="d-inline">
-                                        @Html.AntiForgeryToken()
-                                        <input type="hidden" name="id" value="@d.Id" />
-                                        <button type="submit" class="dropdown-item text-danger"
-                                                onclick="return confirm('Delete @d.CreditorName?')">Delete</button>
-                                    </form>
-                                </li>
-                            </ul>
-                        </div>
+                        <form method="post" asp-action="Delete" class="d-inline">
+                            @Html.AntiForgeryToken()
+                            <input type="hidden" name="id" value="@d.Id" />
+                            <button type="submit" class="btn btn-link btn-sm text-danger p-0"
+                                    title="Delete debt"
+                                    onclick="return confirm('Delete @d.CreditorName?')">&#10005;</button>
+                        </form>
                     </div>
                     <div class="fs-5 fw-bold text-money mb-1" style="color:var(--t1)">@d.Balance.ToString("C2")</div>
                     <div style="font-size:.8125rem;color:var(--tm)">
@@ -134,6 +113,39 @@ else
                     {
                         <div style="font-size:.75rem;color:var(--tf);margin-top:.3rem">Added by @d.AddedByName</div>
                     }
+
+                    <div class="d-flex gap-2 flex-wrap mt-auto pt-3" style="border-top:1px solid var(--border-sub);margin-top:.75rem!important">
+                        <button type="button" class="btn btn-sm btn-primary flex-grow-1"
+                                data-bs-toggle="modal"
+                                data-bs-target="#logPaymentModal"
+                                data-id="@d.Id"
+                                data-name="@d.CreditorName"
+                                data-balance="@d.Balance"
+                                data-min="@(d.MinimumPayment > 0 ? d.MinimumPayment : d.Balance)">
+                            Log Payment
+                        </button>
+                        <button type="button" class="btn btn-sm btn-outline-secondary"
+                                data-bs-toggle="modal"
+                                data-bs-target="#updateDebtModal"
+                                data-id="@d.Id"
+                                data-name="@d.CreditorName"
+                                data-type="@((int)d.Type)"
+                                data-balance="@d.Balance"
+                                data-min="@d.MinimumPayment"
+                                data-rate="@d.InterestRate"
+                                data-due="@(d.DueDate?.ToString("yyyy-MM-dd") ?? "")"
+                                data-notes="@d.Notes">
+                            Edit
+                        </button>
+                        <form method="post" asp-action="MarkPaid" class="d-inline">
+                            @Html.AntiForgeryToken()
+                            <input type="hidden" name="id" value="@d.Id" />
+                            <button type="submit" class="btn btn-sm btn-outline-success"
+                                    onclick="return confirm('Mark @d.CreditorName as paid off ($0)?')">
+                                Paid Off
+                            </button>
+                        </form>
+                    </div>
                 </div>
             </div>
         }
@@ -144,23 +156,44 @@ else
 @if (Model.PaidOffDebts.Any())
 {
     <div class="card">
-        <div class="section-title">Paid Off 🎉</div>
+        <div class="d-flex justify-content-between align-items-center mb-2">
+            <div class="section-title mb-0">Paid Off</div>
+            <span style="font-size:.75rem;color:var(--tm)">Click Edit to update details or set a new balance to reopen</span>
+        </div>
         <div class="table-responsive">
-            <table class="table budget-table table-sm mb-0">
-                <thead><tr><th>Creditor</th><th>Type</th><th>Notes</th><th></th></tr></thead>
+            <table class="table budget-table table-sm mb-0 align-middle">
+                <thead><tr><th>Creditor</th><th>Type</th><th>Notes</th><th class="text-end">Actions</th></tr></thead>
                 <tbody>
                     @foreach (var d in Model.PaidOffDebts)
                     {
                         <tr>
-                            <td style="color:var(--tm)">@d.CreditorName</td>
-                            <td style="color:var(--tf)">@TypeLabel(d.Type)</td>
-                            <td style="color:var(--tf)">@d.Notes</td>
-                            <td style="width:32px">
-                                <form method="post" asp-action="Delete" class="d-inline">
+                            <td class="fw-medium" style="color:var(--t1)">@d.CreditorName</td>
+                            <td style="color:var(--tm)">@TypeLabel(d.Type)</td>
+                            <td style="color:var(--tf)">@(string.IsNullOrWhiteSpace(d.Notes) ? "—" : d.Notes)</td>
+                            <td class="text-end" style="white-space:nowrap">
+                                <button type="button" class="btn btn-sm btn-outline-secondary"
+                                        data-bs-toggle="modal"
+                                        data-bs-target="#updateDebtModal"
+                                        data-id="@d.Id"
+                                        data-name="@d.CreditorName"
+                                        data-type="@((int)d.Type)"
+                                        data-balance="@d.Balance"
+                                        data-min="@d.MinimumPayment"
+                                        data-rate="@d.InterestRate"
+                                        data-due="@(d.DueDate?.ToString("yyyy-MM-dd") ?? "")"
+                                        data-notes="@d.Notes">
+                                    Edit
+                                </button>
+                                <form method="post" asp-action="Reopen" class="d-inline ms-1">
                                     @Html.AntiForgeryToken()
                                     <input type="hidden" name="id" value="@d.Id" />
-                                    <button type="submit" class="btn btn-link btn-xs text-danger p-0"
-                                            onclick="return confirm('Delete?')">&#10005;</button>
+                                    <button type="submit" class="btn btn-sm btn-outline-primary">Reopen</button>
+                                </form>
+                                <form method="post" asp-action="Delete" class="d-inline ms-1">
+                                    @Html.AntiForgeryToken()
+                                    <input type="hidden" name="id" value="@d.Id" />
+                                    <button type="submit" class="btn btn-sm btn-outline-danger"
+                                            onclick="return confirm('Delete @d.CreditorName?')">Delete</button>
                                 </form>
                             </td>
                         </tr>
@@ -226,12 +259,43 @@ else
     </div>
 </div>
 
-@* ── Update Debt Modal ────────────────────────── *@
-<div class="modal fade" id="updateDebtModal" tabindex="-1">
+@* ── Log Payment Modal ────────────────────────── *@
+<div class="modal fade" id="logPaymentModal" tabindex="-1">
     <div class="modal-dialog modal-sm">
         <div class="modal-content">
             <div class="modal-header">
-                <h5 class="modal-title">Update Balance</h5>
+                <h5 class="modal-title">Log Payment</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <form method="post" asp-action="LogPayment">
+                @Html.AntiForgeryToken()
+                <input type="hidden" name="id" id="payDebtId" />
+                <div class="modal-body">
+                    <p style="font-size:.8125rem;color:var(--tm)" class="mb-3">
+                        <strong id="payDebtName" style="color:var(--t1)"></strong> — current balance:
+                        <span id="payDebtBalance" class="text-money fw-semibold"></span>
+                    </p>
+                    <label class="form-label">Payment Amount ($)</label>
+                    <input name="paymentAmount" type="number" step="0.01" min="0.01" class="form-control" id="payAmountInput" required />
+                    <p class="mt-2 mb-0" style="font-size:.75rem;color:var(--tm)">
+                        Deducts directly from your balance (marks paid off automatically if it reaches $0).
+                    </p>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Cancel</button>
+                    <button type="submit" class="btn btn-primary btn-sm">Apply Payment</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+@* ── Edit Debt Modal (works for active and paid-off debts) ── *@
+<div class="modal fade" id="updateDebtModal" tabindex="-1">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">Edit Debt</h5>
                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
             </div>
             <form method="post" asp-action="Update">
@@ -239,18 +303,32 @@ else
                 <input type="hidden" name="id" id="updateId" />
                 <div class="modal-body row g-3">
                     <div class="col-12">
+                        <label class="form-label">Creditor Name</label>
+                        <input name="creditorName" type="text" class="form-control" id="updateName" required maxlength="200" />
+                    </div>
+                    <div class="col-6">
+                        <label class="form-label">Type</label>
+                        <select name="type" class="form-select" id="updateType">
+                            <option value="0">Credit Card</option>
+                            <option value="1">Auto Loan</option>
+                            <option value="2">Personal Loan</option>
+                            <option value="3">Other</option>
+                        </select>
+                    </div>
+                    <div class="col-6">
                         <label class="form-label">Balance ($)</label>
                         <input name="balance" type="number" step="0.01" min="0" class="form-control" id="updateBalance" required />
+                        <div style="font-size:.7rem;color:var(--tm)" class="mt-1">Set to 0 for Paid Off, or &gt; 0 for Active.</div>
                     </div>
-                    <div class="col-12">
+                    <div class="col-6">
                         <label class="form-label">Min. Payment ($)</label>
                         <input name="minimumPayment" type="number" step="0.01" min="0" class="form-control" id="updateMin" />
                     </div>
-                    <div class="col-12">
+                    <div class="col-6">
                         <label class="form-label">APR (%)</label>
                         <input name="interestRate" type="number" step="0.01" min="0" max="100" class="form-control" id="updateRate" placeholder="0.00" />
                     </div>
-                    <div class="col-12">
+                    <div class="col-6">
                         <label class="form-label">Next Due Date</label>
                         <input name="dueDate" type="date" class="form-control" id="updateDue" />
                     </div>
@@ -261,7 +339,7 @@ else
                 </div>
                 <div class="modal-footer">
                     <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-                    <button type="submit" class="btn btn-primary">Save</button>
+                    <button type="submit" class="btn btn-primary">Save Changes</button>
                 </div>
             </form>
         </div>
@@ -270,15 +348,25 @@ else
 
 @section Scripts {
 <script>
-var updateModal = document.getElementById('updateDebtModal');
-updateModal.addEventListener('show.bs.modal', function(e) {
+document.getElementById('updateDebtModal').addEventListener('show.bs.modal', function(e) {
     var btn = e.relatedTarget;
     document.getElementById('updateId').value      = btn.dataset.id;
+    document.getElementById('updateName').value    = btn.dataset.name || '';
+    document.getElementById('updateType').value    = btn.dataset.type || '0';
     document.getElementById('updateBalance').value = btn.dataset.balance;
     document.getElementById('updateMin').value     = btn.dataset.min;
     document.getElementById('updateRate').value    = btn.dataset.rate;
     document.getElementById('updateDue').value     = btn.dataset.due;
-    document.getElementById('updateNotes').value   = btn.dataset.notes;
+    document.getElementById('updateNotes').value   = btn.dataset.notes || '';
+});
+
+document.getElementById('logPaymentModal').addEventListener('show.bs.modal', function(e) {
+    var btn = e.relatedTarget;
+    document.getElementById('payDebtId').value          = btn.dataset.id;
+    document.getElementById('payDebtName').textContent  = btn.dataset.name || '';
+    var bal = parseFloat(btn.dataset.balance || '0');
+    document.getElementById('payDebtBalance').textContent = '$' + bal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    document.getElementById('payAmountInput').value     = btn.dataset.min || '';
 });
 </script>
 }

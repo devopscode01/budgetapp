@@ -49,6 +49,7 @@ builder.Services.AddSingleton<TotpService>();
 builder.Services.Configure<ChatOptions>(builder.Configuration.GetSection(ChatOptions.SectionName));
 builder.Services.AddScoped<ChatService>();
 builder.Services.AddSingleton<ChatJobs>();
+builder.Services.AddScoped<AiClassificationService>();
 builder.Services.AddHttpClient();
 builder.Services.Configure<PlaidOptions>(builder.Configuration.GetSection(PlaidOptions.SectionName));
 builder.Services.AddHttpClient("Plaid", c => c.Timeout = TimeSpan.FromSeconds(30));

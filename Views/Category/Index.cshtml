@@ -1,15 +1,131 @@
 @model List<BudgetApp.Models.UserCategory>
+@using BudgetApp.Models
 @{
     ViewData["Title"] = "Categories";
     var builtIns = (IReadOnlyList<(int Id, string Name, string Color)>)ViewBag.BuiltIns;
+    var rules = ViewBag.MerchantRules as List<MerchantRule> ?? new();
+    var uncatCount = (int)(ViewBag.UncategorizedCount ?? 0);
+    var catMsg = TempData["CatMsg"] as string;
+    var catOk = TempData["CatOk"] as bool? ?? true;
+
+    string CatNameById(int id)
+    {
+        var uc = Model.FirstOrDefault(c => c.Id == id);
+        if (uc is not null) return uc.Name;
+        var bi = builtIns.FirstOrDefault(b => b.Id == id);
+        return string.IsNullOrEmpty(bi.Name) ? $"Category #{id}" : bi.Name;
+    }
 }
 
 <div class="d-flex align-items-center justify-content-between mb-4 flex-wrap gap-2">
     <div>
-        <h4 class="fw-bold mb-0" style="letter-spacing:-.02em">Categories</h4>
-        <p class="mb-0" style="font-size:.8125rem;color:var(--tm)">Manage custom categories for classifying your transactions</p>
+        <h4 class="fw-bold mb-0" style="letter-spacing:-.02em">Categories &amp; Merchant Rules</h4>
+        <p class="mb-0" style="font-size:.8125rem;color:var(--tm)">Auto-rename and classify synced transactions with rules or local AI</p>
     </div>
-    <a asp-controller="Dashboard" asp-action="Index" class="btn btn-sm btn-outline-secondary">← Dashboard</a>
+    <div class="d-flex gap-2 flex-wrap">
+        <form method="post" asp-action="ApplyRules" class="d-inline">
+            @Html.AntiForgeryToken()
+            <button type="submit" class="btn btn-sm btn-outline-secondary">Apply Rules to Existing</button>
+        </form>
+        <form method="post" asp-action="AiClassify" class="d-inline"
+              onsubmit="var b=this.querySelector('button');b.disabled=true;b.textContent='Classifying with AI…';">
+            @Html.AntiForgeryToken()
+            <button type="submit" class="btn btn-sm btn-primary">
+                AI Auto-Classify @(uncatCount > 0 ? $"({uncatCount})" : "")
+            </button>
+        </form>
+        <a asp-controller="Dashboard" asp-action="Index" class="btn btn-sm btn-outline-secondary">← Dashboard</a>
+    </div>
+</div>
+
+@if (!string.IsNullOrWhiteSpace(catMsg))
+{
+    <div class="alert @(catOk ? "alert-success" : "alert-danger") alert-dismissible fade show mb-4" role="alert" style="font-size:.875rem">
+        @catMsg
+        <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+    </div>
+}
+
+@* ── Merchant Rules (Keyword -> Alias + Category) ─────────── *@
+<div class="card mb-4">
+    <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
+        <div>
+            <div class="section-title mb-0">Merchant Rules (Auto-Rename &amp; Categorize)</div>
+            <p class="mb-0" style="font-size:.8125rem;color:var(--tm)">
+                Example: keyword <code>metro</code> → display as <strong>Phone Bill (MetroPCS)</strong> in <strong>Utilities</strong>, or <code>mustang</code> → <strong>Water (Mustang)</strong> in <strong>Water</strong>.
+                Saving a rule immediately updates matching synced transactions and runs on every future daily sync.
+            </p>
+        </div>
+    </div>
+
+    <form method="post" asp-action="AddRule" class="row g-2 align-items-end mt-2 mb-3">
+        @Html.AntiForgeryToken()
+        <div class="col-12 col-md-3">
+            <label class="form-label mb-1">Bank Text Contains</label>
+            <input name="keyword" type="text" class="form-control form-control-sm"
+                   placeholder="e.g. metro, mustang" required maxlength="200" />
+        </div>
+        <div class="col-12 col-md-4">
+            <label class="form-label mb-1">Friendly Name (Alias) <small style="color:var(--tm)">(optional)</small></label>
+            <input name="alias" type="text" class="form-control form-control-sm"
+                   placeholder="e.g. Phone Bill (MetroPCS)" maxlength="200" />
+        </div>
+        <div class="col-12 col-md-3">
+            <label class="form-label mb-1">Category</label>
+            <select name="category" class="form-select form-select-sm">
+                @foreach (var bi in builtIns.Where(b => b.Id != 0))
+                {
+                    <option value="@bi.Id">@bi.Name</option>
+                }
+                @foreach (var uc in Model)
+                {
+                    <option value="@uc.Id">@uc.Name (custom)</option>
+                }
+            </select>
+        </div>
+        <div class="col-12 col-md-2">
+            <button type="submit" class="btn btn-sm btn-primary w-100">+ Save Rule</button>
+        </div>
+    </form>
+
+    @if (!rules.Any())
+    {
+        <p class="mb-0" style="font-size:.8125rem;color:var(--tm)">No custom merchant rules yet. Add one above (built-in rules already match Mustang → Water and MetroPCS → Utilities).</p>
+    }
+    else
+    {
+        <div class="table-responsive">
+            <table class="table budget-table table-sm mb-0 align-middle">
+                <thead>
+                    <tr>
+                        <th>Contains</th>
+                        <th>Friendly Name</th>
+                        <th>Category</th>
+                        <th class="text-end"></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var r in rules)
+                    {
+                        <tr>
+                            <td><code>@r.Keyword</code></td>
+                            <td class="fw-medium">@(string.IsNullOrWhiteSpace(r.Alias) ? "—" : r.Alias)</td>
+                            <td>@CatNameById(r.Category)</td>
+                            <td class="text-end">
+                                <form method="post" asp-action="DeleteRule" class="d-inline">
+                                    @Html.AntiForgeryToken()
+                                    <input type="hidden" name="id" value="@r.Id" />
+                                    <button type="submit" class="btn btn-link btn-xs text-danger p-0"
+                                            onclick="return confirm('Delete rule for \'@r.Keyword\'?')"
+                                            title="Delete rule">&#10005;</button>
+                                </form>
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
 </div>
 
 @* ── Add Custom Category ───────────────────────────────────── *@
@@ -18,14 +134,14 @@
         <div class="card h-100">
             <div class="section-title">Add Custom Category</div>
             <p style="font-size:.8125rem;color:var(--tm)" class="mb-3">
-                Custom categories get IDs starting at 100. Keywords are comma-separated words for auto-classification during import.
+                Custom categories get IDs starting at 100. Keywords are comma-separated words for auto-classification during import and sync.
             </p>
             <form method="post" asp-action="Create">
                 @Html.AntiForgeryToken()
                 <div class="mb-3">
                     <label class="form-label">Name</label>
                     <input name="name" type="text" class="form-control"
-                           placeholder="e.g. Pet Supplies" required maxlength="200" />
+                           placeholder="e.g. Phone Bill" required maxlength="200" />
                 </div>
                 <div class="mb-3">
                     <label class="form-label">Color</label>
@@ -38,7 +154,7 @@
                 <div class="mb-3">
                     <label class="form-label">Keywords <small style="color:var(--tm)">(comma-separated)</small></label>
                     <input name="keywords" type="text" class="form-control"
-                           placeholder="e.g. petco, petsmart, chewy" maxlength="2000" />
+                           placeholder="e.g. metro, metropcs, t-mobile" maxlength="2000" />
                 </div>
                 <div class="mb-3">
                     <label class="form-label">Sort Order</label>
@@ -122,7 +238,7 @@
         {
             <div class="col">
                 <div class="d-flex align-items-center gap-2 p-2"
-                     style="background:var(--card-bg);border-radius:8px;border:1px solid var(--border)">
+                     style="background:var(--surface-2);border-radius:8px;border:1px solid var(--border)">
                     <span style="width:12px;height:12px;border-radius:50%;background:@bi.Color;flex-shrink:0"></span>
                     <span style="font-size:.825rem">@bi.Name</span>
                     <span style="font-size:.725rem;color:var(--tf);margin-left:auto">#@bi.Id</span>
@@ -164,8 +280,8 @@
                     </div>
                 </div>
                 <div class="modal-footer">
-                    <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
-                    <button type="submit" class="btn btn-primary">Save changes</button>
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Save Changes</button>
                 </div>
             </form>
         </div>
@@ -175,13 +291,12 @@
 @section Scripts {
 <script>
 function openEdit(id, name, color, keywords, sortOrder) {
-    document.getElementById('editId').value        = id;
-    document.getElementById('editName').value      = name;
-    document.getElementById('editColor').value     = color;
-    document.getElementById('editKeywords').value  = keywords;
+    document.getElementById('editId').value = id;
+    document.getElementById('editName').value = name;
+    document.getElementById('editColor').value = color;
+    document.getElementById('editKeywords').value = keywords;
     document.getElementById('editSortOrder').value = sortOrder;
-    var modal = new bootstrap.Modal(document.getElementById('editModal'));
-    modal.show();
+    new bootstrap.Modal(document.getElementById('editModal')).show();
 }
 </script>
 }

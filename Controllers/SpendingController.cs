@@ -8,7 +8,11 @@ using Microsoft.EntityFrameworkCore;
 namespace BudgetApp.Controllers;
 
 [Authorize]
-public sealed class SpendingController(SpendingService spending, CurrentUserService currentUser, BudgetApp.Data.BudgetDbContext db) : Controller
+public sealed class SpendingController(
+    SpendingService spending,
+    CurrentUserService currentUser,
+    BudgetApp.Data.BudgetDbContext db,
+    AiClassificationService aiClassify) : Controller
 {
     [HttpGet]
     public async Task<IActionResult> Index(string? ym, string? category, CancellationToken ct)
@@ -144,6 +148,18 @@ public sealed class SpendingController(SpendingService spending, CurrentUserServ
         var bytes    = System.Text.Encoding.UTF8.GetBytes(sb.ToString());
         var filename = $"budget-{month:yyyy-MM}.csv";
         return File(bytes, "text/csv", filename);
+    }
+
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> AiClassify(string? ym, CancellationToken ct)
+    {
+        var householdIds = await currentUser.GetHouseholdUserIdsAsync(db, ct).ConfigureAwait(false);
+        var month = MonthHelper.ParseMonth(ym);
+        var res = await aiClassify.AutoClassifyWithAiAsync(currentUser.UserId, householdIds, month, ct).ConfigureAwait(false);
+        TempData["SpendingMsg"] = res.Message;
+        TempData["SpendingOk"] = res.Success;
+        return RedirectToAction(nameof(Index), new { ym });
     }
 
     [HttpGet]

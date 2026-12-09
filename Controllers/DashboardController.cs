@@ -109,6 +109,11 @@ public sealed class DashboardController(SpendingService spending, CurrentUserSer
             PaceTarget       = paceTarget,
             RecurringCharges = recurring
         };
+        ViewBag.UserCategories = await db.UserCategories
+            .Where(c => householdIds.Contains(c.UserId))
+            .OrderBy(c => c.SortOrder).ThenBy(c => c.Name)
+            .AsNoTracking()
+            .ToListAsync(ct).ConfigureAwait(false);
         return View(vm);
     }
 }

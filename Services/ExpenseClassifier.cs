@@ -16,7 +16,7 @@ public sealed class ExpenseClassifier(IOptions<BudgetOptions> options)
     [
         (@"(MORTGAGE|MTG PAY|HOME LOAN|ESCROW|LOAN PMT|HOME MTG)", ExpenseCategory.Mortgage),
         (@"(WATER|SEWER|AQUA\s|AQUA-|CITY\s*OF.*WATER|MUSTANG|MUSTANG\s+SUD)", ExpenseCategory.Water),
-        (@"(ELECTRIC|UTIL|UTILITY|POWER|ENERGY|PEPCO|DUKE\s|COMED|PGE|SMUD|CON\s*ED|NGRID|COSERV|CO\.?\s*SERV|ATMOS)", ExpenseCategory.Utilities),
+        (@"(ELECTRIC|UTIL|UTILITY|POWER|ENERGY|PEPCO|DUKE\s|COMED|PGE|SMUD|CON\s*ED|NGRID|COSERV|CO\.?\s*SERV|ATMOS|METRO\s*PCS|METROPCS|METRO\s+BY\s+T|T-?MOBILE|VERIZON|AT&T|ATT\s|SPECTRUM|FRONTIER|COMCAST|XFINITY|STARLINK)", ExpenseCategory.Utilities),
         (@"(INSURANCE|GEICO|STATE\s*FARM|ALLSTATE|PROGRESSIVE|USAA|LIBERTY\s*MUTUAL|HUMANA|ANTHEM|CIGNA|AETNA|KAISER)", ExpenseCategory.Insurance),
         (@"(NETFLIX|SPOTIFY|HULU|DISNEY|HBO|APPLE\.COM|GOOGLE\s|OPENAI|CURSOR|GITHUB|DROPBOX|ADOBE|MICROSOFT\s*365|AMAZON\s*PRIME|YOUTUBE)", ExpenseCategory.Subscriptions),
         (@"(WHOLE\s*FOODS|TRADER|KROGER|SAFEWAY|PUBLIX|WEGMANS|ALDI|COSTCO\s*WHSE|GROCERY)", ExpenseCategory.Groceries),
@@ -25,7 +25,8 @@ public sealed class ExpenseClassifier(IOptions<BudgetOptions> options)
         (@"(PHARMACY|CVS|WALGREENS|RITE\s*AID|HOSPITAL|CLINIC|DENTAL|DOCTOR)", ExpenseCategory.Healthcare),
         (@"(CHASE\s*CREDIT|CHASE\s*CRD|CHASE\s*CARD|CHASE\s*EPAY)", ExpenseCategory.ChaseCredit),
         (@"(TEXANS\s*CU|TEXANS\s*CREDIT|TEXANS\s*FED|TEXANS\s*FCU|TEXANSCREDIT)", ExpenseCategory.TexansCreditUnion),
-        (@"(NEFURNMART|NFMCARDPMT|NEBRASKA\s*FURN|NE\s*FURNITURE)", ExpenseCategory.NebraskaFurnitureMart)
+        (@"(NEFURNMART|NFMCARDPMT|NEBRASKA\s*FURN|NE\s*FURNITURE)", ExpenseCategory.NebraskaFurnitureMart),
+        (@"(ROBINHOOD|COINBASE|FIDELITY|VANGUARD|SCHWAB|E\*?TRADE|TD\s*AMERITRADE|WEBULL|ACORNS|BETTERMENT|WEALTHFRONT|KRAKEN|GEMINI|SOFI\s*INVEST|M1\s*FINANCE|PUBLIC\.COM|TREASURYDIRECT)", ExpenseCategory.Investments)
     ];
 
     private const RegexOptions Ci = RegexOptions.IgnoreCase | RegexOptions.Compiled;

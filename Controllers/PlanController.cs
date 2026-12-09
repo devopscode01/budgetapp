@@ -27,6 +27,7 @@ public sealed class PlanController(
         (ExpenseCategory.Healthcare,    "Healthcare",    "#EF4444"),
         (ExpenseCategory.Subscriptions, "Subscriptions", "#6366F1"),
         (ExpenseCategory.Savings,       "Savings",       "#059669"),
+        (ExpenseCategory.Investments,   "Investments",   "#0EA5E9"),
         (ExpenseCategory.ChaseCredit,       "Chase Credit",           "#1A56DB"),
         (ExpenseCategory.TexansCreditUnion, "Texans Credit Union",    "#0E9F6E"),
         (ExpenseCategory.NebraskaFurnitureMart, "Nebraska Furniture Mart", "#B45309"),

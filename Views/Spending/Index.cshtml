@@ -24,6 +24,7 @@
             ExpenseCategory.Subscriptions => "#6366F1",
             ExpenseCategory.Healthcare    => "#EF4444",
             ExpenseCategory.Savings       => "#059669",
+            ExpenseCategory.Investments   => "#0EA5E9",
             ExpenseCategory.Other         => "#64748B",
             _                             => "#94A3B8"
         };
@@ -69,14 +70,31 @@
         </p>
     </div>
     <div class="d-flex gap-2 flex-wrap">
+        <form method="post" asp-controller="Spending" asp-action="AiClassify" class="d-inline"
+              onsubmit="var b=this.querySelector('button');b.disabled=true;b.textContent='Classifying with AI…';">
+            @Html.AntiForgeryToken()
+            <input type="hidden" name="ym" value="@Model.MonthYm" />
+            <button type="submit" class="btn btn-sm btn-primary">AI Auto-Classify</button>
+        </form>
+        <a asp-controller="Category" asp-action="Index"
+           class="btn btn-sm btn-outline-secondary">Rules &amp; Categories</a>
         <a asp-controller="Spending" asp-action="Search" asp-route-ym="@Model.MonthYm"
-           class="btn btn-sm btn-outline-secondary">🔍 Search all months</a>
+           class="btn btn-sm btn-outline-secondary">Search all months</a>
         <a asp-controller="Spending" asp-action="Export" asp-route-ym="@Model.MonthYm"
            class="btn btn-sm btn-outline-secondary">↓ Export CSV</a>
         <a asp-controller="Dashboard" asp-action="Index" asp-route-ym="@Model.MonthYm"
            class="btn btn-sm btn-outline-secondary">← Dashboard</a>
     </div>
 </div>
+
+@if (TempData["SpendingMsg"] is string sMsg)
+{
+    var sOk = TempData["SpendingOk"] as bool? ?? true;
+    <div class="alert @(sOk ? "alert-success" : "alert-danger") alert-dismissible fade show mb-3" role="alert" style="font-size:.875rem">
+        @sMsg
+        <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+    </div>
+}
 
 @* ── Category filter chips ─────────────────── *@
 <div class="mb-4" style="display:flex;flex-wrap:wrap;gap:.4rem;align-items:center">

@@ -30,7 +30,10 @@ public enum ExpenseCategory
     NebraskaFurnitureMart = 15,
     /// <summary>Money moving between your own accounts (to/from savings, paying a card whose purchases are
     /// imported separately). Not spending and not income.</summary>
-    Transfer = 16
+    Transfer = 16,
+
+    /// <summary>Brokerage, retirement, and crypto investments (Robinhood, Coinbase, Fidelity, Vanguard, etc.).</summary>
+    Investments = 17
 }
 
 public static class ExpenseCategoryKinds

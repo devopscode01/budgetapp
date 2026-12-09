@@ -49,21 +49,23 @@ public sealed class DebtController(BudgetDbContext db, CurrentUserService curren
         if (!string.IsNullOrWhiteSpace(creditorName))
         {
             DateOnly? due = DateOnly.TryParse(dueDate, out var d) ? d : null;
+            var cleanBalance = Math.Max(0m, balance);
             db.Debts.Add(new Debt
             {
                 UserId = currentUser.UserId,
                 CreditorName = creditorName.Trim(),
                 Type = type,
-                Balance = balance,
-                MinimumPayment = minimumPayment,
-                InterestRate = interestRate,
+                Balance = cleanBalance,
+                MinimumPayment = Math.Max(0m, minimumPayment),
+                InterestRate = Math.Max(0m, interestRate),
                 DueDate = due,
                 Notes = notes?.Trim() ?? "",
-                IsActive = true,
+                IsActive = cleanBalance > 0m,
                 UpdatedUtc = DateTime.UtcNow,
                 AddedByName = currentUser.DisplayName
             });
             await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            TempData["DebtMsg"] = $"Added {creditorName.Trim()}.";
         }
         return RedirectToAction(nameof(Index));
     }
@@ -72,6 +74,8 @@ public sealed class DebtController(BudgetDbContext db, CurrentUserService curren
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> Update(
         int id,
+        [FromForm] string? creditorName,
+        [FromForm] DebtType? type,
         [FromForm] decimal balance,
         [FromForm] decimal minimumPayment,
         [FromForm] decimal interestRate,
@@ -85,13 +89,51 @@ public sealed class DebtController(BudgetDbContext db, CurrentUserService curren
             .ConfigureAwait(false);
         if (debt is not null)
         {
-            debt.Balance = balance;
-            debt.MinimumPayment = minimumPayment;
-            debt.InterestRate = interestRate;
+            if (!string.IsNullOrWhiteSpace(creditorName))
+                debt.CreditorName = creditorName.Trim();
+            if (type.HasValue)
+                debt.Type = type.Value;
+            debt.Balance = Math.Max(0m, balance);
+            debt.MinimumPayment = Math.Max(0m, minimumPayment);
+            debt.InterestRate = Math.Max(0m, interestRate);
             debt.DueDate = DateOnly.TryParse(dueDate, out var d) ? d : null;
-            debt.Notes = notes?.Trim() ?? debt.Notes;
+            debt.Notes = notes?.Trim() ?? "";
+            debt.IsActive = debt.Balance > 0m;
             debt.UpdatedUtc = DateTime.UtcNow;
             await db.SaveChangesAsync(ct).ConfigureAwait(false);
+
+            TempData["DebtMsg"] = debt.IsActive
+                ? $"Updated {debt.CreditorName} (balance: {debt.Balance:C2})."
+                : $"Updated {debt.CreditorName} — balance is $0, marked as paid off.";
+        }
+        return RedirectToAction(nameof(Index));
+    }
+
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> LogPayment(
+        int id,
+        [FromForm] decimal paymentAmount,
+        CancellationToken ct)
+    {
+        if (paymentAmount <= 0m)
+            return RedirectToAction(nameof(Index));
+
+        var householdIds = await currentUser.GetHouseholdUserIdsAsync(db, ct).ConfigureAwait(false);
+        var debt = await db.Debts
+            .FirstOrDefaultAsync(d => d.Id == id && householdIds.Contains(d.UserId), ct)
+            .ConfigureAwait(false);
+        if (debt is not null)
+        {
+            debt.Balance = Math.Max(0m, debt.Balance - paymentAmount);
+            if (debt.Balance == 0m)
+                debt.IsActive = false;
+            debt.UpdatedUtc = DateTime.UtcNow;
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+
+            TempData["DebtMsg"] = debt.Balance == 0m
+                ? $"Logged {paymentAmount:C2} payment — {debt.CreditorName} is now paid off!"
+                : $"Logged {paymentAmount:C2} payment on {debt.CreditorName} ({debt.Balance:C2} remaining).";
         }
         return RedirectToAction(nameof(Index));
     }
@@ -110,6 +152,27 @@ public sealed class DebtController(BudgetDbContext db, CurrentUserService curren
             debt.Balance = 0;
             debt.UpdatedUtc = DateTime.UtcNow;
             await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            TempData["DebtMsg"] = $"Marked {debt.CreditorName} as paid off!";
+        }
+        return RedirectToAction(nameof(Index));
+    }
+
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> Reopen(int id, [FromForm] decimal? newBalance, CancellationToken ct)
+    {
+        var householdIds = await currentUser.GetHouseholdUserIdsAsync(db, ct).ConfigureAwait(false);
+        var debt = await db.Debts
+            .FirstOrDefaultAsync(d => d.Id == id && householdIds.Contains(d.UserId), ct)
+            .ConfigureAwait(false);
+        if (debt is not null)
+        {
+            debt.IsActive = true;
+            if (newBalance.HasValue && newBalance.Value > 0m)
+                debt.Balance = newBalance.Value;
+            debt.UpdatedUtc = DateTime.UtcNow;
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            TempData["DebtMsg"] = $"Reopened {debt.CreditorName} as an active debt.";
         }
         return RedirectToAction(nameof(Index));
     }
@@ -124,8 +187,10 @@ public sealed class DebtController(BudgetDbContext db, CurrentUserService curren
             .ConfigureAwait(false);
         if (debt is not null)
         {
+            var name = debt.CreditorName;
             db.Debts.Remove(debt);
             await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            TempData["DebtMsg"] = $"Deleted {name}.";
         }
         return RedirectToAction(nameof(Index));
     }

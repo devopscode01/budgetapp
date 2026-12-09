@@ -20,6 +20,7 @@ public sealed class BudgetDbContext(DbContextOptions<BudgetDbContext> options) :
     public DbSet<BudgetGoal> BudgetGoals => Set<BudgetGoal>();
     public DbSet<ApiTotpSession> ApiTotpSessions => Set<ApiTotpSession>();
     public DbSet<PlaidItem> PlaidItems => Set<PlaidItem>();
+    public DbSet<MerchantRule> MerchantRules => Set<MerchantRule>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -166,6 +167,14 @@ public sealed class BudgetDbContext(DbContextOptions<BudgetDbContext> options) :
             e.Property(x => x.ProtectedAccessToken).HasMaxLength(2048);
             e.Property(x => x.Cursor).HasMaxLength(1024);
             e.Property(x => x.LastError).HasMaxLength(1000);
+        });
+
+        modelBuilder.Entity<MerchantRule>(e =>
+        {
+            e.HasIndex(x => x.UserId);
+            e.Property(x => x.UserId).HasMaxLength(128);
+            e.Property(x => x.Keyword).HasMaxLength(200);
+            e.Property(x => x.Alias).HasMaxLength(200);
         });
     }
 
@@ -378,6 +387,21 @@ public sealed class BudgetDbContext(DbContextOptions<BudgetDbContext> options) :
             cancellationToken: ct).ConfigureAwait(false);
         await Database.ExecuteSqlRawAsync(
             """CREATE INDEX IF NOT EXISTS "IX_PlaidItems_UserId" ON "PlaidItems" ("UserId");""",
+            cancellationToken: ct).ConfigureAwait(false);
+
+        // MerchantRules table (keyword -> clean alias + category)
+        await Database.ExecuteSqlRawAsync(
+            """
+            CREATE TABLE IF NOT EXISTS "MerchantRules" (
+                "Id" INTEGER NOT NULL CONSTRAINT "PK_MerchantRules" PRIMARY KEY AUTOINCREMENT,
+                "UserId" TEXT NOT NULL DEFAULT '',
+                "Keyword" TEXT NOT NULL DEFAULT '',
+                "Alias" TEXT NULL,
+                "Category" INTEGER NOT NULL DEFAULT 0
+            );
+            """, cancellationToken: ct).ConfigureAwait(false);
+        await Database.ExecuteSqlRawAsync(
+            """CREATE INDEX IF NOT EXISTS "IX_MerchantRules_UserId" ON "MerchantRules" ("UserId");""",
             cancellationToken: ct).ConfigureAwait(false);
 
         foreach (var sql in new[]
