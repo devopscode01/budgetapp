@@ -15,7 +15,9 @@ public record ApiBill(
     int? LinkedDebtId, string? LinkedDebtName, bool IsActive, string Notes,
     bool IsPaidThisMonth, int DaysUntilDue, ApiBillPaymentInfo? PaymentThisMonth);
 
-public record ApiBillPaymentInfo(int Id, decimal Amount, string AcknowledgedAt, string By, int? LinkedTransactionId);
+public record ApiBillPaymentInfo(
+    int Id, decimal Amount, string AcknowledgedAt, string By,
+    int? LinkedTransactionId, string? LinkedTransactionDescription = null);
 
 public record AddBillRequest(string Name, decimal? Amount, int DayOfMonth, int? LinkedDebtId, string? Notes);
 public record UpdateBillRequest(string Name, decimal? Amount, int DayOfMonth, int? LinkedDebtId, string? Notes);
@@ -57,6 +59,7 @@ public sealed class BillsApiController(
             .Where(b => hids.Contains(b.UserId) && b.IsActive)
             .Include(b => b.LinkedDebt)
             .Include(b => b.Payments.Where(p => p.Month >= monthStart))
+                .ThenInclude(p => p.LinkedTransaction)
             .OrderBy(b => b.DayOfMonth == 31 ? 32 : b.DayOfMonth)
             .AsNoTracking()
             .ToListAsync(ct).ConfigureAwait(false);
@@ -209,6 +212,7 @@ public sealed class BillsApiController(
         if (existing is not null)
         {
             existing.LinkedTransactionId = req.TransactionId;
+            existing.LinkedTransaction   = tx;
             existing.Amount              = req.Amount;
             await db.SaveChangesAsync(ct).ConfigureAwait(false);
         }
@@ -234,10 +238,50 @@ public sealed class BillsApiController(
                 AcknowledgedByName  = currentUser.DisplayName,
                 DebtDeducted        = deductedDebt,
                 LinkedTransactionId = req.TransactionId,
+                LinkedTransaction   = tx,
             };
             db.BillPayments.Add(payment);
             await db.SaveChangesAsync(ct).ConfigureAwait(false);
             bill.Payments.Add(payment);
+        }
+
+        return Ok(ToDto(bill, today));
+    }
+
+    /// <summary>Unmarks a bill as paid for the current month (unlinking any transaction and restoring any debt deduction).</summary>
+    [HttpDelete("bills/{id:int}/payment")]
+    public async Task<IActionResult> UnpayBill(int id, CancellationToken ct)
+    {
+        var (hids, ok) = await VerifyAsync(ct);
+        if (!ok) return Forbid();
+
+        var today    = DateOnly.FromDateTime(DateTime.Today);
+        var monthKey = new DateOnly(today.Year, today.Month, 1);
+
+        var bill = await db.BillAlerts
+            .Include(b => b.Payments.Where(p => p.Month == monthKey))
+            .Include(b => b.LinkedDebt)
+            .FirstOrDefaultAsync(b => b.Id == id && hids.Contains(b.UserId), ct)
+            .ConfigureAwait(false);
+        if (bill is null) return NotFound();
+
+        var existing = bill.Payments.FirstOrDefault(p => p.Month == monthKey);
+        if (existing is not null)
+        {
+            if (existing.DebtDeducted && bill.LinkedDebtId.HasValue && existing.Amount > 0)
+            {
+                var debt = bill.LinkedDebt
+                    ?? await db.Debts.FindAsync(new object[] { bill.LinkedDebtId.Value }, ct).ConfigureAwait(false);
+                if (debt is not null && hids.Contains(debt.UserId))
+                {
+                    debt.Balance += existing.Amount;
+                    if (debt.Balance > 0) debt.IsActive = true;
+                    debt.UpdatedUtc = DateTime.UtcNow;
+                }
+            }
+            db.BillPayments.Remove(existing);
+            bill.Payments.Remove(existing);
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
         }
 
         return Ok(ToDto(bill, today));
@@ -354,7 +398,8 @@ public sealed class BillsApiController(
                 payment.Id, payment.Amount,
                 payment.AcknowledgedUtc.ToString("o"),
                 payment.AcknowledgedByName,
-                payment.LinkedTransactionId));
+                payment.LinkedTransactionId,
+                payment.LinkedTransaction is null ? null : (payment.LinkedTransaction.Alias ?? payment.LinkedTransaction.Description)));
     }
 
     private static string BuildPrompt(

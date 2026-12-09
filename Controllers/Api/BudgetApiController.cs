@@ -639,8 +639,20 @@ public sealed class BudgetApiController(
     {
         var (hids, ok) = await VerifyAsync(ct);
         if (!ok) return Forbid();
-        if (string.IsNullOrWhiteSpace(req.Question)) return BadRequest(new { error = "Type a question." });
-        return Ok(new { id = jobs.Start(currentUser.UserId, currentUser.DisplayName, hids, req.History ?? [], req.Question.Trim()) });
+        if (string.IsNullOrWhiteSpace(req.Question)) return BadRequest(new { error = "Type a message." });
+        var hid = await ResolveHouseholdIdAsync(ct).ConfigureAwait(false);
+        return Ok(new
+        {
+            id = jobs.Start(
+                currentUser.UserId,
+                currentUser.DisplayName,
+                hid,
+                hids,
+                req.History ?? [],
+                req.Question.Trim(),
+                req.Correction,
+                req.UndoActionIds)
+        });
     }
 
     [HttpGet("chat/{id}")]
@@ -650,8 +662,90 @@ public sealed class BudgetApiController(
         if (!ok) return Forbid();
         var (found, answer) = jobs.Poll(id, currentUser.UserId);
         if (!found) return NotFound();
-        return Ok(answer is null ? new { done = false, answer = (string?)null, lookups = (IReadOnlyList<string>?)null }
-                                 : new { done = true, answer = (string?)answer.Answer, lookups = (IReadOnlyList<string>?)answer.Lookups });
+        return Ok(answer is null
+            ? new { done = false, answer = (string?)null, lookups = (IReadOnlyList<string>?)null, actions = (IReadOnlyList<ChatActionSummary>?)null }
+            : new { done = true, answer = (string?)answer.Answer, lookups = (IReadOnlyList<string>?)answer.Lookups, actions = (IReadOnlyList<ChatActionSummary>?)answer.Actions });
+    }
+
+    [HttpPost("chat/undo/{logId:int}")]
+    public async Task<IActionResult> ChatUndo(int logId, [FromServices] ChatService chat, CancellationToken ct)
+    {
+        var (hids, ok) = await VerifyAsync(ct);
+        if (!ok) return Forbid();
+        var res = await chat.UndoActionAsync(logId, hids, ct).ConfigureAwait(false);
+        return res.Ok ? Ok(new { ok = true, message = res.Message }) : BadRequest(new { ok = false, message = res.Message });
+    }
+
+    [HttpGet("chat/logs")]
+    public async Task<IActionResult> ChatLogs(CancellationToken ct)
+    {
+        var (hids, ok) = await VerifyAsync(ct);
+        if (!ok) return Forbid();
+        var logs = await db.AiActionLogs.AsNoTracking()
+            .Where(l => hids.Contains(l.UserId))
+            .OrderByDescending(l => l.CreatedUtc)
+            .Take(25)
+            .Select(l => new { l.Id, l.ActionType, l.Summary, l.IsUndone, createdUtc = l.CreatedUtc.ToString("O") })
+            .ToListAsync(ct).ConfigureAwait(false);
+        return Ok(logs);
+    }
+
+    [HttpGet("chat/memories")]
+    public async Task<IActionResult> ChatMemories(CancellationToken ct)
+    {
+        var (_, ok) = await VerifyAsync(ct);
+        if (!ok) return Forbid();
+        var hid = await ResolveHouseholdIdAsync(ct).ConfigureAwait(false);
+        var memories = await db.AiMemories.AsNoTracking()
+            .Where(m => m.HouseholdId == hid)
+            .OrderByDescending(m => m.CreatedUtc)
+            .Take(25)
+            .Select(m => new { m.Id, m.Note, m.SourceQuestion, createdUtc = m.CreatedUtc.ToString("O") })
+            .ToListAsync(ct).ConfigureAwait(false);
+        return Ok(memories);
+    }
+
+    [HttpPost("chat/memories")]
+    public async Task<IActionResult> ChatSaveMemory([FromBody] BudgetApp.Controllers.ChatSaveMemoryRequest req, CancellationToken ct)
+    {
+        var (_, ok) = await VerifyAsync(ct);
+        if (!ok) return Forbid();
+        if (string.IsNullOrWhiteSpace(req.Note)) return BadRequest(new { error = "Note is required." });
+        var hid = await ResolveHouseholdIdAsync(ct).ConfigureAwait(false);
+        var note = req.Note.Trim();
+        if (note.Length > 1000) note = note[..1000];
+        var mem = new AiMemory
+        {
+            UserId = currentUser.UserId,
+            HouseholdId = hid,
+            Note = note,
+            SourceQuestion = string.IsNullOrWhiteSpace(req.SourceQuestion) ? null : req.SourceQuestion.Trim()[..Math.Min(500, req.SourceQuestion.Trim().Length)],
+            CreatedUtc = DateTime.UtcNow
+        };
+        db.AiMemories.Add(mem);
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+        return Ok(new { id = mem.Id, note = mem.Note, createdUtc = mem.CreatedUtc.ToString("O") });
+    }
+
+    [HttpDelete("chat/memories/{id:int}")]
+    public async Task<IActionResult> ChatDeleteMemory(int id, CancellationToken ct)
+    {
+        var (_, ok) = await VerifyAsync(ct);
+        if (!ok) return Forbid();
+        var hid = await ResolveHouseholdIdAsync(ct).ConfigureAwait(false);
+        var mem = await db.AiMemories.FirstOrDefaultAsync(m => m.Id == id && m.HouseholdId == hid, ct).ConfigureAwait(false);
+        if (mem is not null)
+        {
+            db.AiMemories.Remove(mem);
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+        }
+        return NoContent();
+    }
+
+    private async Task<string> ResolveHouseholdIdAsync(CancellationToken ct)
+    {
+        var bu = await db.BudgetUsers.AsNoTracking().FirstOrDefaultAsync(u => u.Id == currentUser.UserId, ct).ConfigureAwait(false);
+        return bu?.HouseholdId ?? currentUser.UserId;
     }
 
     // ── Categories ────────────────────────────────────────────────────────────

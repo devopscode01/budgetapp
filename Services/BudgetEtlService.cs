@@ -855,7 +855,11 @@ public sealed class BudgetEtlService(
 
     private static readonly HashSet<string> BillStopWords = new(StringComparer.OrdinalIgnoreCase)
     {
-        "bill", "bills", "payment", "payments", "monthly", "auto", "autopay", "the", "and", "for", "loan", "card", "account"
+        "bill", "bills", "payment", "payments", "pay", "monthly", "auto", "autopay", "the", "and", "for",
+        "loan", "card", "account", "car", "home", "mart", "online", "service", "services", "energy",
+        "water", "electric", "electricity", "gas", "insurance", "credit", "union", "bank", "financial",
+        "mortgage", "rent", "phone", "internet", "mobile", "wireless", "utility", "utilities", "medical",
+        "hospital", "plan", "fee", "fees", "personal"
     };
 
     /// <summary>
@@ -886,6 +890,12 @@ public sealed class BudgetEtlService(
 
         if (bills.Count == 0) return 0;
 
+        var alreadyLinkedTxIds = bills
+            .SelectMany(b => b.Payments)
+            .Where(p => p.LinkedTransactionId.HasValue)
+            .Select(p => p.LinkedTransactionId!.Value)
+            .ToHashSet();
+
         var recentTxs = await db.ParsedTransactions
             .Where(t => householdIds.Contains(t.UserId) &&
                         !t.IsSplit &&
@@ -903,7 +913,7 @@ public sealed class BudgetEtlService(
             string.IsNullOrWhiteSpace(s)
                 ? []
                 : Regex.Split(s.ToLowerInvariant(), @"[^a-z0-9]+")
-                    .Where(w => w.Length >= 3 && !BillStopWords.Contains(w))
+                    .Where(w => w.Length >= 4 && !BillStopWords.Contains(w))
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList();
 
@@ -915,22 +925,34 @@ public sealed class BudgetEtlService(
 
             var billCompact = Compact(bill.Name);
             var debtCompact = bill.LinkedDebt is not null ? Compact(bill.LinkedDebt.CreditorName) : "";
+            // Match strictly against bill name and linked creditor name (never Notes, which contain generic words)
             var billWords = SignificantWords(bill.Name)
                 .Concat(SignificantWords(bill.LinkedDebt?.CreditorName))
-                .Concat(SignificantWords(bill.Notes))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
             var matched = recentTxs.FirstOrDefault(t =>
             {
+                if (alreadyLinkedTxIds.Contains(t.Id)) return false;
+
+                // Avoid matching tiny convenience fees (< $5) unless the bill itself is small
+                if (t.Amount < 5m && (!bill.Amount.HasValue || bill.Amount.Value > 10m))
+                    return false;
+
                 var hayRaw = $"{t.Alias ?? ""} {t.Description}".ToLowerInvariant();
                 var hayCompact = Compact(hayRaw);
                 if (string.IsNullOrEmpty(hayCompact)) return false;
 
+                var hayTokens = Regex.Split(hayRaw, @"[^a-z0-9]+")
+                    .Where(tok => tok.Length >= 3)
+                    .ToArray();
+
                 var nameMatch =
-                    (billCompact.Length >= 4 && hayCompact.Contains(billCompact, StringComparison.Ordinal)) ||
-                    (debtCompact.Length >= 4 && hayCompact.Contains(debtCompact, StringComparison.Ordinal)) ||
-                    billWords.Any(w => hayRaw.Contains(w, StringComparison.Ordinal));
+                    (billCompact.Length >= 6 && hayCompact.Contains(billCompact, StringComparison.Ordinal)) ||
+                    (debtCompact.Length >= 6 && hayCompact.Contains(debtCompact, StringComparison.Ordinal)) ||
+                    billWords.Any(w => hayTokens.Any(tok =>
+                        tok.Equals(w, StringComparison.Ordinal) ||
+                        (w.Length >= 5 && tok.StartsWith(w, StringComparison.Ordinal))));
 
                 if (!nameMatch) return false;
 
@@ -946,6 +968,7 @@ public sealed class BudgetEtlService(
             });
 
             if (matched is null) continue;
+            alreadyLinkedTxIds.Add(matched.Id);
 
             var amount = matched.Amount > 0 ? matched.Amount : (bill.Amount ?? 0m);
             var deductedDebt = false;

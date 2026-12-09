@@ -21,6 +21,8 @@ public sealed class BudgetDbContext(DbContextOptions<BudgetDbContext> options) :
     public DbSet<ApiTotpSession> ApiTotpSessions => Set<ApiTotpSession>();
     public DbSet<PlaidItem> PlaidItems => Set<PlaidItem>();
     public DbSet<MerchantRule> MerchantRules => Set<MerchantRule>();
+    public DbSet<AiActionLog> AiActionLogs => Set<AiActionLog>();
+    public DbSet<AiMemory> AiMemories => Set<AiMemory>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -175,6 +177,25 @@ public sealed class BudgetDbContext(DbContextOptions<BudgetDbContext> options) :
             e.Property(x => x.UserId).HasMaxLength(128);
             e.Property(x => x.Keyword).HasMaxLength(200);
             e.Property(x => x.Alias).HasMaxLength(200);
+        });
+
+        modelBuilder.Entity<AiActionLog>(e =>
+        {
+            e.HasIndex(x => x.UserId);
+            e.HasIndex(x => x.CreatedUtc);
+            e.Property(x => x.UserId).HasMaxLength(128);
+            e.Property(x => x.ActionType).HasMaxLength(64);
+            e.Property(x => x.EntityType).HasMaxLength(64);
+            e.Property(x => x.Summary).HasMaxLength(500);
+        });
+
+        modelBuilder.Entity<AiMemory>(e =>
+        {
+            e.HasIndex(x => x.HouseholdId);
+            e.Property(x => x.UserId).HasMaxLength(128);
+            e.Property(x => x.HouseholdId).HasMaxLength(128);
+            e.Property(x => x.Note).HasMaxLength(1000);
+            e.Property(x => x.SourceQuestion).HasMaxLength(500);
         });
     }
 
@@ -402,6 +423,43 @@ public sealed class BudgetDbContext(DbContextOptions<BudgetDbContext> options) :
             """, cancellationToken: ct).ConfigureAwait(false);
         await Database.ExecuteSqlRawAsync(
             """CREATE INDEX IF NOT EXISTS "IX_MerchantRules_UserId" ON "MerchantRules" ("UserId");""",
+            cancellationToken: ct).ConfigureAwait(false);
+
+        // AiActionLogs table (audit trail + 1-click undo for AI assistant actions)
+        await Database.ExecuteSqlRawAsync(
+            """
+            CREATE TABLE IF NOT EXISTS "AiActionLogs" (
+                "Id" INTEGER NOT NULL CONSTRAINT "PK_AiActionLogs" PRIMARY KEY AUTOINCREMENT,
+                "UserId" TEXT NOT NULL DEFAULT '',
+                "ActionType" TEXT NOT NULL DEFAULT '',
+                "EntityType" TEXT NOT NULL DEFAULT '',
+                "EntityId" INTEGER NOT NULL DEFAULT 0,
+                "Summary" TEXT NOT NULL DEFAULT '',
+                "BeforeJson" TEXT NULL,
+                "AfterJson" TEXT NULL,
+                "CreatedUtc" TEXT NOT NULL DEFAULT '',
+                "IsUndone" INTEGER NOT NULL DEFAULT 0,
+                "UndoneUtc" TEXT NULL
+            );
+            """, cancellationToken: ct).ConfigureAwait(false);
+        await Database.ExecuteSqlRawAsync(
+            """CREATE INDEX IF NOT EXISTS "IX_AiActionLogs_UserId" ON "AiActionLogs" ("UserId");""",
+            cancellationToken: ct).ConfigureAwait(false);
+
+        // AiMemories table (persistent household corrections & preferences injected into AI chat context)
+        await Database.ExecuteSqlRawAsync(
+            """
+            CREATE TABLE IF NOT EXISTS "AiMemories" (
+                "Id" INTEGER NOT NULL CONSTRAINT "PK_AiMemories" PRIMARY KEY AUTOINCREMENT,
+                "UserId" TEXT NOT NULL DEFAULT '',
+                "HouseholdId" TEXT NOT NULL DEFAULT '',
+                "Note" TEXT NOT NULL DEFAULT '',
+                "SourceQuestion" TEXT NULL,
+                "CreatedUtc" TEXT NOT NULL DEFAULT ''
+            );
+            """, cancellationToken: ct).ConfigureAwait(false);
+        await Database.ExecuteSqlRawAsync(
+            """CREATE INDEX IF NOT EXISTS "IX_AiMemories_HouseholdId" ON "AiMemories" ("HouseholdId");""",
             cancellationToken: ct).ConfigureAwait(false);
 
         foreach (var sql in new[]

@@ -1,13 +1,16 @@
+@using BudgetApp.Models
 @{
     ViewData["Title"] = "Ask";
     var configured = ViewBag.Configured is true;
+    var memories = ViewBag.Memories as List<AiMemory> ?? new();
+    var recentLogs = ViewBag.RecentLogs as List<AiActionLog> ?? new();
 }
 
-<div class="d-flex align-items-center justify-content-between mb-4 flex-wrap gap-2">
+<div class="d-flex align-items-center justify-content-between mb-3 flex-wrap gap-2">
     <div>
         <h4 class="fw-bold mb-0" style="letter-spacing:-.02em">Budget Assistant</h4>
         <p class="mb-0" style="font-size:.8125rem;color:var(--tm)">
-            Ask about spending, add or pay bills, link transactions to bills, log expenses, update debts, set budget limits, or add merchant rules.
+            Ask questions or manage bills, transactions, debts, budgets, and merchant rules. Every AI edit is tagged and undoable.
         </p>
     </div>
 </div>
@@ -18,40 +21,144 @@
 }
 else
 {
-<div class="card chat-card">
-    <div id="chatLog" class="chat-log" aria-live="polite">
-        <div class="chat-empty" id="chatEmpty">
-            <p class="mb-2" style="color:var(--tm)">Try:</p>
-            <div class="d-flex flex-wrap gap-2">
-                <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">Add a Toyota bill</button>
-                <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">Show my bills for this month</button>
-                <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">Add a $45 grocery transaction today</button>
-                <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">Set a $500 monthly budget for Groceries</button>
-                <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">What were our biggest categories in the last 3 months?</button>
-                <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">Create a rule: metro → Phone Bill (MetroPCS) in Utilities</button>
+<div class="row g-3 align-items-start">
+    @* ── Main chat column ──────────────────────────────────── *@
+    <div class="col-12 col-lg-8">
+        <div class="card chat-card">
+            <div id="chatLog" class="chat-log" aria-live="polite">
+                <div class="chat-empty" id="chatEmpty">
+                    <p class="mb-2" style="color:var(--tm)">Try:</p>
+                    <div class="d-flex flex-wrap gap-2">
+                        <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">Add a Toyota bill</button>
+                        <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">Show my bills for this month</button>
+                        <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">Add a $45 grocery transaction today</button>
+                        <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">Set a $500 monthly budget for Groceries</button>
+                        <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">What were our biggest categories in the last 3 months?</button>
+                        <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">Create a rule: metro → Phone Bill (MetroPCS) in Utilities</button>
+                    </div>
+                </div>
+            </div>
+            <form id="chatForm" class="chat-form">
+                @Html.AntiForgeryToken()
+                <input id="chatInput" class="form-control" type="text" maxlength="1000" autocomplete="off"
+                       placeholder="Ask a question or give a command (e.g. 'Add Toyota bill', 'Mark water bill paid')…" aria-label="Your message" />
+                <button id="chatSend" class="btn btn-primary" type="submit">Send</button>
+            </form>
+            <p class="mb-0 mt-2" style="font-size:.75rem;color:var(--tf)">Deletes always ask for confirmation first. Every change is logged with 1-click Undo.</p>
+        </div>
+    </div>
+
+    @* ── Side panel: AI Memory + AI Audit Log ──────────────── *@
+    <div class="col-12 col-lg-4">
+        <div class="card mb-3">
+            <div class="d-flex justify-content-between align-items-center mb-2">
+                <div class="section-title mb-0">AI Memory (Saved Context)</div>
+                <span class="ai-tag">Always active</span>
+            </div>
+            <p style="font-size:.78rem;color:var(--tm)" class="mb-2">
+                Verified corrections and household rules stored here are included in every future chat.
+            </p>
+            <form id="addMemoryForm" class="d-flex gap-2 mb-3">
+                <input id="memoryInput" type="text" class="form-control form-control-sm"
+                       placeholder="e.g. Toyota bill is paid from wife's account" maxlength="1000" />
+                <button type="submit" class="btn btn-sm btn-outline-primary flex-shrink-0">Add</button>
+            </form>
+            <div id="memoryList" class="ai-side-list">
+                @if (!memories.Any())
+                {
+                    <p class="mb-0" style="font-size:.8rem;color:var(--tf)">No saved memories yet. Flag and revise any reply to save a correction here.</p>
+                }
+                else
+                {
+                    @foreach (var m in memories)
+                    {
+                        <div class="ai-side-item" data-memory-id="@m.Id">
+                            <span style="font-size:.8rem;color:var(--t1);flex:1">@m.Note</span>
+                            <button type="button" class="btn btn-link btn-xs text-danger p-0 ms-2 del-memory-btn" data-id="@m.Id" title="Remove memory">&#10005;</button>
+                        </div>
+                    }
+                }
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="d-flex justify-content-between align-items-center mb-2">
+                <div class="section-title mb-0">AI Activity Log</div>
+                <button type="button" id="refreshLogsBtn" class="btn btn-link btn-sm p-0" style="font-size:.75rem;text-decoration:none">Refresh</button>
+            </div>
+            <div id="auditLogList" class="ai-side-list">
+                @if (!recentLogs.Any())
+                {
+                    <p class="mb-0" style="font-size:.8rem;color:var(--tf)">No AI changes yet. Write actions appear here with 1-click Undo.</p>
+                }
+                else
+                {
+                    @foreach (var l in recentLogs)
+                    {
+                        <div class="ai-side-item align-items-start" data-log-id="@l.Id">
+                            <span class="ai-avatar-xs">AI</span>
+                            <div style="flex:1;min-width:0">
+                                <div style="font-size:.78rem;color:var(--t1);@(l.IsUndone ? "text-decoration:line-through;opacity:.6" : "")">@l.Summary</div>
+                                <div style="font-size:.7rem;color:var(--tf)">@l.CreatedUtc.ToLocalTime().ToString("MMM d, h:mm tt")</div>
+                            </div>
+                            @if (l.IsUndone)
+                            {
+                                <span style="font-size:.7rem;color:var(--tm)">Undone</span>
+                            }
+                            else
+                            {
+                                <button type="button" class="btn btn-sm btn-outline-danger py-0 px-2 undo-log-btn" style="font-size:.7rem" data-id="@l.Id">Undo</button>
+                            }
+                        </div>
+                    }
+                }
             </div>
         </div>
     </div>
-    <form id="chatForm" class="chat-form">
-        @Html.AntiForgeryToken()
-        <input id="chatInput" class="form-control" type="text" maxlength="1000" autocomplete="off"
-               placeholder="Ask a question or give a command (e.g. 'Add Toyota bill', 'Mark water bill paid')…" aria-label="Your message" />
-        <button id="chatSend" class="btn btn-primary" type="submit">Send</button>
-    </form>
-    <p class="mb-0 mt-2" style="font-size:.75rem;color:var(--tf)">Answers can take up to a minute or two: the model runs on your own server.</p>
 </div>
 }
 
 <style>
-    .chat-card { display:flex; flex-direction:column; min-height:60vh; }
-    .chat-log { flex:1; display:flex; flex-direction:column; gap:.75rem; padding-bottom:1rem; overflow-y:auto; max-height:65vh; }
-    .chat-msg { max-width:85%; padding:.625rem .875rem; border-radius:var(--radius); font-size:.9rem; line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere; }
-    .chat-user { align-self:flex-end; background:var(--brand); color:#fff; }
-    .chat-bot { align-self:flex-start; background:var(--surface-2); color:var(--t1); border:1px solid var(--border); }
+    .chat-card { display:flex; flex-direction:column; min-height:66vh; }
+    .chat-log { flex:1; display:flex; flex-direction:column; gap:.85rem; padding-bottom:1rem; overflow-y:auto; max-height:68vh; }
+    .chat-row { display:flex; align-items:flex-start; gap:.5rem; }
+    .chat-row-user { justify-content:flex-end; }
+    .ai-avatar {
+        width:28px; height:28px; border-radius:50%; flex-shrink:0;
+        background:var(--brand-subtle); color:var(--brand); border:1px solid var(--brand);
+        display:flex; align-items:center; justify-content:center;
+        font-size:.6875rem; font-weight:700; margin-top:2px;
+    }
+    .ai-avatar-xs {
+        width:20px; height:20px; border-radius:50%; flex-shrink:0;
+        background:var(--brand-subtle); color:var(--brand);
+        display:inline-flex; align-items:center; justify-content:center;
+        font-size:.6rem; font-weight:700; margin-top:2px;
+    }
+    .ai-tag {
+        font-size:.6875rem; font-weight:600; padding:.15rem .5rem; border-radius:999px;
+        background:var(--brand-subtle); color:var(--brand);
+    }
+    .chat-msg { max-width:86%; padding:.65rem .9rem; border-radius:var(--radius); font-size:.9rem; line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere; }
+    .chat-user { background:var(--brand); color:#fff; }
+    .chat-bot { background:var(--surface-2); color:var(--t1); border:1px solid var(--border); }
     .chat-bot.chat-error { border-color:var(--red); }
-    .chat-lookups { font-size:.75rem; color:var(--tm); margin-top:.375rem; white-space:normal; }
+    .chat-lookups { font-size:.73rem; color:var(--tm); margin-top:.4rem; white-space:normal; }
+    .chat-actions-list { display:flex; flex-direction:column; gap:.35rem; margin-top:.5rem; white-space:normal; }
+    .chat-action-pill {
+        display:flex; align-items:center; justify-content:space-between; gap:.5rem;
+        background:var(--surface); border:1px solid var(--border); border-radius:var(--radius-xs);
+        padding:.3rem .55rem; font-size:.78rem;
+    }
+    .chat-msg-tools { display:flex; gap:.5rem; flex-wrap:wrap; margin-top:.45rem; white-space:normal; }
+    .chat-revise-box {
+        margin-top:.55rem; padding:.55rem; background:var(--surface); border:1px solid var(--border);
+        border-radius:var(--radius-sm); white-space:normal;
+    }
     .chat-form { display:flex; gap:.5rem; border-top:1px solid var(--border); padding-top:1rem; }
     .chat-thinking { color:var(--tm); font-style:italic; }
+    .ai-side-list { display:flex; flex-direction:column; gap:.5rem; max-height:260px; overflow-y:auto; }
+    .ai-side-item { display:flex; align-items:center; gap:.5rem; padding:.45rem .5rem; background:var(--surface-2); border:1px solid var(--border-sub); border-radius:var(--radius-xs); }
 </style>
 
 @section Scripts {
@@ -65,17 +172,6 @@ else
     const token = form.querySelector('input[name="__RequestVerificationToken"]').value;
     const history = [];
 
-    function bubble(cls, text) {
-        document.getElementById('chatEmpty')?.remove();
-        const div = document.createElement('div');
-        div.className = 'chat-msg ' + cls;
-        div.textContent = text;
-        log.appendChild(div);
-        log.scrollTop = log.scrollHeight;
-        return div;
-    }
-
-    // Shows **bold** from the model as bold, without ever inserting its text as HTML.
     function setText(el, text) {
         el.textContent = '';
         text.split(/(\*\*[^*]+\*\*)/).forEach(part => {
@@ -89,46 +185,300 @@ else
         });
     }
 
+    function addUserRow(text) {
+        document.getElementById('chatEmpty')?.remove();
+        const row = document.createElement('div');
+        row.className = 'chat-row chat-row-user';
+        const div = document.createElement('div');
+        div.className = 'chat-msg chat-user';
+        div.textContent = text;
+        row.appendChild(div);
+        log.appendChild(row);
+        log.scrollTop = log.scrollHeight;
+        return div;
+    }
+
+    function addBotRow(initialText) {
+        document.getElementById('chatEmpty')?.remove();
+        const row = document.createElement('div');
+        row.className = 'chat-row';
+        const av = document.createElement('div');
+        av.className = 'ai-avatar';
+        av.title = 'AI Budget Assistant';
+        av.textContent = 'AI';
+        const bubble = document.createElement('div');
+        bubble.className = 'chat-msg chat-bot chat-thinking';
+        bubble.textContent = initialText;
+        row.appendChild(av);
+        row.appendChild(bubble);
+        log.appendChild(row);
+        log.scrollTop = log.scrollHeight;
+        return bubble;
+    }
+
     function busy(on) { input.disabled = on; send.disabled = on; send.textContent = on ? 'Working…' : 'Send'; }
 
-    async function ask(question) {
-        bubble('chat-user', question);
-        const pending = bubble('chat-bot chat-thinking', 'Working on it…');
+    async function undoLogId(logId, btnEl, textEl) {
+        if (btnEl) { btnEl.disabled = true; btnEl.textContent = 'Undoing…'; }
+        try {
+            const r = await fetch('/Chat/Undo', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'RequestVerificationToken': token },
+                body: JSON.stringify({ logId })
+            });
+            const d = await r.json();
+            if (!r.ok || !d.ok) {
+                alert(d.message || 'Could not undo.');
+                if (btnEl) { btnEl.disabled = false; btnEl.textContent = 'Undo'; }
+                return;
+            }
+            if (btnEl) btnEl.replaceWith(Object.assign(document.createElement('span'), { textContent: 'Undone', style: 'font-size:.72rem;color:var(--tm)' }));
+            if (textEl) { textEl.style.textDecoration = 'line-through'; textEl.style.opacity = '0.6'; }
+            refreshLogs();
+        } catch {
+            if (btnEl) { btnEl.disabled = false; btnEl.textContent = 'Undo'; }
+        }
+    }
+
+    async function saveMemory(note, sourceQuestion, triggerBtn) {
+        if (!note || !note.trim()) return;
+        if (triggerBtn) { triggerBtn.disabled = true; triggerBtn.textContent = 'Saving…'; }
+        const r = await fetch('/Chat/SaveMemory', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'RequestVerificationToken': token },
+            body: JSON.stringify({ note: note.trim(), sourceQuestion: sourceQuestion || null })
+        });
+        if (r.ok) {
+            if (triggerBtn) { triggerBtn.textContent = 'Saved to AI Memory'; }
+            refreshMemories();
+        } else if (triggerBtn) {
+            triggerBtn.disabled = false;
+            triggerBtn.textContent = 'Remember this';
+        }
+    }
+
+    async function refreshMemories() {
+        const list = document.getElementById('memoryList');
+        if (!list) return;
+        const r = await fetch('/Chat/Memories');
+        if (!r.ok) return;
+        const items = await r.json();
+        list.innerHTML = '';
+        if (!items.length) {
+            list.innerHTML = '<p class="mb-0" style="font-size:.8rem;color:var(--tf)">No saved memories yet.</p>';
+            return;
+        }
+        items.forEach(m => {
+            const div = document.createElement('div');
+            div.className = 'ai-side-item';
+            const span = document.createElement('span');
+            span.style.cssText = 'font-size:.8rem;color:var(--t1);flex:1';
+            span.textContent = m.note;
+            const del = document.createElement('button');
+            del.type = 'button';
+            del.className = 'btn btn-link btn-xs text-danger p-0 ms-2';
+            del.innerHTML = '&#10005;';
+            del.addEventListener('click', () => deleteMemory(m.id));
+            div.appendChild(span);
+            div.appendChild(del);
+            list.appendChild(div);
+        });
+    }
+
+    async function deleteMemory(id) {
+        await fetch('/Chat/DeleteMemory?id=' + id, {
+            method: 'POST',
+            headers: { 'RequestVerificationToken': token }
+        });
+        refreshMemories();
+    }
+
+    async function refreshLogs() {
+        const list = document.getElementById('auditLogList');
+        if (!list) return;
+        const r = await fetch('/Chat/Logs');
+        if (!r.ok) return;
+        const items = await r.json();
+        list.innerHTML = '';
+        if (!items.length) {
+            list.innerHTML = '<p class="mb-0" style="font-size:.8rem;color:var(--tf)">No AI changes yet.</p>';
+            return;
+        }
+        items.forEach(l => {
+            const div = document.createElement('div');
+            div.className = 'ai-side-item align-items-start';
+            const av = document.createElement('span');
+            av.className = 'ai-avatar-xs';
+            av.textContent = 'AI';
+            const body = document.createElement('div');
+            body.style.cssText = 'flex:1;min-width:0';
+            const sum = document.createElement('div');
+            sum.style.cssText = 'font-size:.78rem;color:var(--t1);' + (l.isUndone ? 'text-decoration:line-through;opacity:.6' : '');
+            sum.textContent = l.summary;
+            const dt = document.createElement('div');
+            dt.style.cssText = 'font-size:.7rem;color:var(--tf)';
+            dt.textContent = new Date(l.createdUtc).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+            body.appendChild(sum);
+            body.appendChild(dt);
+            div.appendChild(av);
+            div.appendChild(body);
+            if (l.isUndone) {
+                const u = document.createElement('span');
+                u.style.cssText = 'font-size:.7rem;color:var(--tm)';
+                u.textContent = 'Undone';
+                div.appendChild(u);
+            } else {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'btn btn-sm btn-outline-danger py-0 px-2';
+                btn.style.fontSize = '.7rem';
+                btn.textContent = 'Undo';
+                btn.addEventListener('click', () => undoLogId(l.id, btn, sum));
+                div.appendChild(btn);
+            }
+            list.appendChild(div);
+        });
+    }
+
+    function renderBotReply(bubble, result, originalQuestion, historySnapshot, lastCorrection) {
+        bubble.classList.remove('chat-thinking', 'chat-error');
+        const body = document.createElement('div');
+        setText(body, result.answer || '(no answer)');
+        bubble.textContent = '';
+        bubble.appendChild(body);
+
+        const actions = result.actions || [];
+        if (actions.length) {
+            const wrap = document.createElement('div');
+            wrap.className = 'chat-actions-list';
+            actions.forEach(a => {
+                const pill = document.createElement('div');
+                pill.className = 'chat-action-pill';
+                const left = document.createElement('div');
+                left.style.cssText = 'display:flex;align-items:center;gap:.4rem;min-width:0';
+                const badge = document.createElement('span');
+                badge.className = 'ai-avatar-xs';
+                badge.textContent = 'AI';
+                const txt = document.createElement('span');
+                txt.textContent = a.summary;
+                left.appendChild(badge);
+                left.appendChild(txt);
+                pill.appendChild(left);
+
+                if (a.isUndone) {
+                    const u = document.createElement('span');
+                    u.style.cssText = 'font-size:.72rem;color:var(--tm)';
+                    u.textContent = 'Undone';
+                    pill.appendChild(u);
+                } else {
+                    const undoBtn = document.createElement('button');
+                    undoBtn.type = 'button';
+                    undoBtn.className = 'btn btn-sm btn-outline-danger py-0 px-2 flex-shrink-0';
+                    undoBtn.style.fontSize = '.72rem';
+                    undoBtn.textContent = 'Undo';
+                    undoBtn.addEventListener('click', () => undoLogId(a.logId, undoBtn, txt));
+                    pill.appendChild(undoBtn);
+                }
+                wrap.appendChild(pill);
+            });
+            bubble.appendChild(wrap);
+            refreshLogs();
+        }
+
+        if (result.lookups && result.lookups.length) {
+            const note = document.createElement('div');
+            note.className = 'chat-lookups';
+            note.textContent = 'Actions: ' + result.lookups.join(' · ');
+            bubble.appendChild(note);
+        }
+
+        // Toolbar: Flag / Revise + Save correction to AI Memory
+        const tools = document.createElement('div');
+        tools.className = 'chat-msg-tools';
+
+        const flagBtn = document.createElement('button');
+        flagBtn.type = 'button';
+        flagBtn.className = 'btn btn-sm btn-outline-secondary py-0 px-2';
+        flagBtn.style.fontSize = '.73rem';
+        flagBtn.textContent = 'Flag & Revise';
+        tools.appendChild(flagBtn);
+
+        if (lastCorrection) {
+            const memBtn = document.createElement('button');
+            memBtn.type = 'button';
+            memBtn.className = 'btn btn-sm btn-outline-success py-0 px-2';
+            memBtn.style.fontSize = '.73rem';
+            memBtn.textContent = 'Remember this correction';
+            memBtn.addEventListener('click', () => saveMemory(lastCorrection, originalQuestion, memBtn));
+            tools.appendChild(memBtn);
+        }
+
+        bubble.appendChild(tools);
+
+        const reviseBox = document.createElement('div');
+        reviseBox.className = 'chat-revise-box d-none';
+        reviseBox.innerHTML =
+            '<div style="font-size:.75rem;font-weight:600;margin-bottom:.35rem">What was wrong? I\'ll regenerate a revised answer:</div>' +
+            '<input type="text" class="form-control form-control-sm mb-2 revise-input" placeholder="e.g. MetroPCS is Phone Bill, or Toyota is due on the 12th" />' +
+            (actions.length ? '<label class="d-flex align-items-center gap-2 mb-2" style="font-size:.75rem"><input type="checkbox" class="form-check-input m-0 revise-undo" checked /> Undo AI changes from this reply first</label>' : '') +
+            '<div class="d-flex gap-2">' +
+            '<button type="button" class="btn btn-sm btn-primary py-0 px-2 revise-go" style="font-size:.75rem">Regenerate</button>' +
+            '<button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2 revise-cancel" style="font-size:.75rem">Cancel</button>' +
+            '</div>';
+        bubble.appendChild(reviseBox);
+
+        flagBtn.addEventListener('click', () => {
+            reviseBox.classList.toggle('d-none');
+            if (!reviseBox.classList.contains('d-none')) reviseBox.querySelector('.revise-input').focus();
+        });
+        reviseBox.querySelector('.revise-cancel').addEventListener('click', () => reviseBox.classList.add('d-none'));
+        reviseBox.querySelector('.revise-go').addEventListener('click', async () => {
+            const corr = reviseBox.querySelector('.revise-input').value.trim();
+            if (!corr) return;
+            const undoChk = reviseBox.querySelector('.revise-undo');
+            const undoIds = (undoChk && undoChk.checked) ? actions.filter(a => !a.isUndone).map(a => a.logId) : [];
+            await runChat(originalQuestion, historySnapshot, bubble, corr, undoIds);
+        });
+
+        log.scrollTop = log.scrollHeight;
+    }
+
+    async function runChat(question, historyToSend, targetBubble, correction, undoActionIds) {
+        targetBubble.classList.add('chat-thinking');
+        targetBubble.classList.remove('chat-error');
+        targetBubble.textContent = correction ? 'Revising answer with your feedback…' : 'Working on it…';
         busy(true);
         try {
             const start = await fetch('/Chat/Ask', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'RequestVerificationToken': token },
-                body: JSON.stringify({ question, history })
+                body: JSON.stringify({ question, history: historyToSend, correction: correction || null, undoActionIds: undoActionIds || null })
             });
-            if (!start.ok) throw new Error('The server refused the question (' + start.status + ').');
+            if (!start.ok) throw new Error('Server refused the request (' + start.status + ').');
             const { id } = await start.json();
             let result;
             for (let i = 0; i < 200; i++) {
                 await new Promise(r => setTimeout(r, 2000));
                 const r = await fetch('/Chat/Result?id=' + encodeURIComponent(id));
-                if (!r.ok) throw new Error('Lost track of the answer. Try asking again.');
+                if (!r.ok) throw new Error('Lost track of the answer. Try again.');
                 result = await r.json();
                 if (result.done) break;
             }
             if (!result || !result.done) throw new Error('No answer came back. Try again.');
-            pending.classList.remove('chat-thinking');
-            setText(pending, result.answer || '(no answer)');
-            if (result.lookups && result.lookups.length) {
-                const note = document.createElement('div');
-                note.className = 'chat-lookups';
-                note.textContent = 'Actions: ' + result.lookups.join(' · ');
-                pending.appendChild(note);
+
+            renderBotReply(targetBubble, result, question, historyToSend, correction || null);
+            if (!correction) {
+                history.push({ role: 'user', content: question }, { role: 'assistant', content: result.answer || '' });
+            } else if (history.length >= 2) {
+                history[history.length - 1] = { role: 'assistant', content: result.answer || '' };
             }
-            history.push({ role: 'user', content: question }, { role: 'assistant', content: result.answer || '' });
-        } catch (e) {
-            pending.classList.remove('chat-thinking');
-            pending.classList.add('chat-error');
-            pending.textContent = e.message;
+        } catch (err) {
+            targetBubble.classList.remove('chat-thinking');
+            targetBubble.classList.add('chat-error');
+            targetBubble.textContent = err.message || 'Something went wrong.';
         } finally {
             busy(false);
             input.focus();
-            log.scrollTop = log.scrollHeight;
         }
     }
 
@@ -137,9 +487,39 @@ else
         const q = input.value.trim();
         if (!q) return;
         input.value = '';
-        ask(q);
+        const snap = history.slice();
+        addUserRow(q);
+        const bubble = addBotRow('Working on it…');
+        runChat(q, snap, bubble, null, null);
     });
-    document.querySelectorAll('.chat-suggest').forEach(b => b.addEventListener('click', () => ask(b.textContent)));
+
+    document.querySelectorAll('.chat-suggest').forEach(btn =>
+        btn.addEventListener('click', () => {
+            const q = btn.textContent;
+            const snap = history.slice();
+            addUserRow(q);
+            const bubble = addBotRow('Working on it…');
+            runChat(q, snap, bubble, null, null);
+        }));
+
+    document.getElementById('addMemoryForm')?.addEventListener('submit', async e => {
+        e.preventDefault();
+        const mi = document.getElementById('memoryInput');
+        if (!mi.value.trim()) return;
+        await saveMemory(mi.value.trim(), null, null);
+        mi.value = '';
+    });
+
+    document.querySelectorAll('.del-memory-btn').forEach(btn =>
+        btn.addEventListener('click', () => deleteMemory(parseInt(btn.dataset.id, 10))));
+
+    document.querySelectorAll('.undo-log-btn').forEach(btn =>
+        btn.addEventListener('click', () => {
+            const row = btn.closest('.ai-side-item');
+            undoLogId(parseInt(btn.dataset.id, 10), btn, row?.querySelector('div > div'));
+        }));
+
+    document.getElementById('refreshLogsBtn')?.addEventListener('click', refreshLogs);
 })();
 </script>
 }
