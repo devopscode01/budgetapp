@@ -260,7 +260,7 @@ public sealed class BudgetApiController(
 
         var total = vm.TotalSpend > 0 ? vm.TotalSpend : 1m;
         var catDtos = vm.CategoryTotals
-            .Where(c => c.Category != ExpenseCategory.Income)
+            .Where(c => c.Category.IsSpending())
             .OrderByDescending(c => c.Amount)
             .Select(c => new ApiCategory(
                 ResolveCatName(c.Category), ResolveCatColor(c.Category), c.Amount, c.Count,
@@ -608,6 +608,52 @@ public sealed class BudgetApiController(
         return Ok(new { inserted, skipped });
     }
 
+    [HttpPost("import/csv")]
+    public async Task<IActionResult> ImportCsv([FromForm] List<IFormFile> files, CancellationToken ct)
+    {
+        var (_, ok) = await VerifyAsync(ct);
+        if (!ok) return Forbid();
+        if (files.Count == 0 || files.Any(f => !f.FileName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase)))
+            return BadRequest(new { error = "Send one or more .csv files." });
+
+        var texts = new List<(string, string)>();
+        foreach (var f in files)
+        {
+            using var reader = new StreamReader(f.OpenReadStream(), System.Text.Encoding.UTF8);
+            texts.Add((f.FileName, await reader.ReadToEndAsync(ct).ConfigureAwait(false)));
+        }
+        var results = await etl.ImportCsvFilesAsync(texts, currentUser.UserId, ct).ConfigureAwait(false);
+        return Ok(new
+        {
+            inserted = results.Sum(r => r.Inserted),
+            skipped  = results.Sum(r => r.Skipped),
+            files    = results.Select(r => new { r.FileName, source = r.Source.ToString(), r.Inserted, r.Skipped, r.Error })
+        });
+    }
+
+    // ── Chat (same background-job flow as the web page) ──────────────────────
+
+    [HttpPost("chat")]
+    public async Task<IActionResult> ChatAsk([FromBody] BudgetApp.Controllers.ChatAskRequest req,
+        [FromServices] ChatJobs jobs, CancellationToken ct)
+    {
+        var (hids, ok) = await VerifyAsync(ct);
+        if (!ok) return Forbid();
+        if (string.IsNullOrWhiteSpace(req.Question)) return BadRequest(new { error = "Type a question." });
+        return Ok(new { id = jobs.Start(currentUser.UserId, hids, req.History ?? [], req.Question.Trim()) });
+    }
+
+    [HttpGet("chat/{id}")]
+    public async Task<IActionResult> ChatResult(string id, [FromServices] ChatJobs jobs, CancellationToken ct)
+    {
+        var (_, ok) = await VerifyAsync(ct);
+        if (!ok) return Forbid();
+        var (found, answer) = jobs.Poll(id, currentUser.UserId);
+        if (!found) return NotFound();
+        return Ok(answer is null ? new { done = false, answer = (string?)null, lookups = (IReadOnlyList<string>?)null }
+                                 : new { done = true, answer = (string?)answer.Answer, lookups = (IReadOnlyList<string>?)answer.Lookups });
+    }
+
     // ── Categories ────────────────────────────────────────────────────────────
 
     private static readonly IReadOnlyList<ApiCategoryDto> BuiltInCategories =
@@ -632,6 +678,7 @@ public sealed class BudgetApiController(
                     ExpenseCategory.ChaseCredit         => "Chase Credit",
                     ExpenseCategory.TexansCreditUnion   => "Texans Credit Union",
                     ExpenseCategory.NebraskaFurnitureMart => "Nebraska Furniture Mart",
+                    ExpenseCategory.Transfer            => "Transfer",
                     _ => c.ToString()
                 },
                 CatColor(c),
@@ -893,6 +940,7 @@ public sealed class BudgetApiController(
         ExpenseCategory.ChaseCredit           => "#1A56DB",
         ExpenseCategory.TexansCreditUnion     => "#0E9F6E",
         ExpenseCategory.NebraskaFurnitureMart => "#B45309",
+        ExpenseCategory.Transfer              => "#78716C",
         _                                 => "#94A3B8"
     };
 }

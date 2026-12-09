@@ -42,6 +42,8 @@
            asp-controller="Import" asp-action="Index">Import</a>
         <a class="nav-link @(ViewContext.RouteData.Values["controller"]?.ToString() == "Category" ? "active" : "")"
            asp-controller="Category" asp-action="Index">Categories</a>
+        <a class="nav-link @(ViewContext.RouteData.Values["controller"]?.ToString() == "Chat" ? "active" : "")"
+           asp-controller="Chat" asp-action="Index">Ask</a>
     </div>
 
     <div class="nav-right">

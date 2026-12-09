@@ -46,6 +46,9 @@ builder.Services.AddScoped<BudgetGoalService>();
 builder.Services.AddScoped<LlmService>();
 builder.Services.AddMemoryCache();
 builder.Services.AddSingleton<TotpService>();
+builder.Services.Configure<ChatOptions>(builder.Configuration.GetSection(ChatOptions.SectionName));
+builder.Services.AddScoped<ChatService>();
+builder.Services.AddSingleton<ChatJobs>();
 builder.Services.AddHttpClient();
 
 // Persist data protection keys to the Data volume so cookies survive container restarts

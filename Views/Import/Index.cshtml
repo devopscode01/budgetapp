@@ -56,6 +56,28 @@
         </div>
     </div>
 
+    @* CSV import *@
+    <div class="col-md-6">
+        <div class="card h-100">
+            <div class="section-title">Upload Transaction History (CSV)</div>
+            <p style="font-size:.8125rem;color:var(--tm)" class="mb-3">
+                Download your activity as CSV from Chase or Bank of America (checking or credit card) and drop the
+                files here. Any date range works, and transactions land in the right months by date. Card payments
+                and transfers between your own accounts aren't counted as spending, refunds lower it, and anything
+                already imported is skipped.
+            </p>
+            <form method="post" asp-action="UploadCsv" enctype="multipart/form-data">
+                @Html.AntiForgeryToken()
+                <input type="hidden" name="ym" value="@Model.MonthYm" />
+                <div class="mb-3">
+                    <label class="form-label">Select CSV files</label>
+                    <input type="file" name="files" multiple accept=".csv,text/csv" class="form-control" required />
+                </div>
+                <button type="submit" class="btn btn-outline-primary w-100">Import CSV</button>
+            </form>
+        </div>
+    </div>
+
     @* TXT import *@
     <div class="col-md-6">
         <div class="card h-100">

@@ -1,4 +1,5 @@
 using BudgetApp.Data;
+using BudgetApp.Models;
 using BudgetApp.Services;
 using BudgetApp.ViewModels;
 using Microsoft.AspNetCore.Authorization;
@@ -95,6 +96,54 @@ public sealed class ImportController(BudgetEtlService etl, SpendingService spend
         SetTempData($"TXT import: {inserted} transaction(s) added, {skipped} duplicate(s) skipped.", inserted > 0 || skipped > 0, inserted, skipped, null);
         return RedirectToAction(nameof(Index), new { ym });
     }
+
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> UploadCsv(
+        [FromForm] List<IFormFile>? files,
+        string? ym,
+        CancellationToken ct)
+    {
+        var csvs = (files ?? []).Where(f => f.Length > 0).ToList();
+        if (csvs.Count == 0)
+        {
+            SetTempData("No file selected.", false, 0, 0, null);
+            return RedirectToAction(nameof(Index), new { ym });
+        }
+        if (csvs.Any(f => !f.FileName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase)))
+        {
+            SetTempData("Only .csv files are supported for this import.", false, 0, 0, null);
+            return RedirectToAction(nameof(Index), new { ym });
+        }
+
+        var texts = new List<(string, string)>();
+        foreach (var f in csvs)
+        {
+            using var reader = new StreamReader(f.OpenReadStream(), System.Text.Encoding.UTF8);
+            texts.Add((f.FileName, await reader.ReadToEndAsync(ct).ConfigureAwait(false)));
+        }
+
+        var results  = await etl.ImportCsvFilesAsync(texts, currentUser.UserId, ct).ConfigureAwait(false);
+        var inserted = results.Sum(r => r.Inserted);
+        var skipped  = results.Sum(r => r.Skipped);
+        var log = string.Join("\n", results.Select(r => r.Error is null
+            ? $"{r.FileName}: {CsvSourceLabel(r.Source)} — {r.Inserted} added, {r.Skipped} already imported"
+            : $"{r.FileName}: {r.Error}"));
+        var failed = results.Count(r => r.Error is not null);
+        var msg = $"CSV import: {inserted} transaction(s) added, {skipped} already imported" +
+                  (failed > 0 ? $", {failed} file(s) not recognised." : ".");
+        SetTempData(msg, failed == 0, inserted, skipped, log);
+        return RedirectToAction(nameof(Index), new { ym });
+    }
+
+    private static string CsvSourceLabel(StatementSource s) => s switch
+    {
+        StatementSource.ChaseCardCsv => "Chase credit card",
+        StatementSource.ChaseBankCsv => "Chase checking/savings",
+        StatementSource.BofACardCsv  => "Bank of America credit card",
+        StatementSource.BofABankCsv  => "Bank of America checking/savings",
+        _ => "Unknown"
+    };
 
     [HttpPost]
     [ValidateAntiForgeryToken]

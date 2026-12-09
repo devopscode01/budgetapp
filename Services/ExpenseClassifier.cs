@@ -28,6 +28,31 @@ public sealed class ExpenseClassifier(IOptions<BudgetOptions> options)
         (@"(NEFURNMART|NFMCARDPMT|NEBRASKA\s*FURN|NE\s*FURNITURE)", ExpenseCategory.NebraskaFurnitureMart)
     ];
 
+    private const RegexOptions Ci = RegexOptions.IgnoreCase | RegexOptions.Compiled;
+
+    /// <summary>A payment arriving on a credit card (the matching bank withdrawal is the transfer).</summary>
+    private static readonly Regex CardPaymentReceived = new(
+        @"(PAYMENT\s*-?\s*THANK\s*YOU|AUTOPAY|AUTOMATIC\s+PAYMENT|ONLINE\s+PAYMENT|MOBILE\s+PAYMENT|PAYMENT\s+RECEIVED|^PAYMENT\b|BA\s+ELECTRONIC\s+PAYMENT)", Ci);
+
+    /// <summary>Money moved between your own bank accounts.</summary>
+    private static readonly Regex OwnAccountTransfer = new(
+        @"(ONLINE\s+BANKING\s+TRANSFER|ONLINE\s+TRANSFER\s+(TO|FROM)|INTERNAL\s+TRANSFER|TRANSFER\s+(TO|FROM)\s+(SAV|CHK|CHECKING|SAVINGS|MMA|MONEY\s+MARKET))", Ci);
+
+    /// <summary>
+    /// Paying a Bank of America credit card from checking. Its purchases are imported from the card's own CSV,
+    /// so the payment is a transfer. (Chase card payments map to the Chase Credit category, also a transfer.)
+    /// Payments to cards whose purchases aren't imported stay as spending.
+    /// </summary>
+    private static readonly Regex BofACardPayment = new(
+        @"(BANK\s+OF\s+AMERICA\s+CREDIT\s+CARD|ONLINE\s+BANKING\s+PAYMENT\s+TO\s+CRD|PAYMENT\s+TO\s+CRD\s+\d)", Ci);
+
+    /// <summary>True when a credit-card line is the card being paid (skip it; the bank side records the transfer).</summary>
+    public static bool IsCardPaymentReceived(string description) => CardPaymentReceived.IsMatch(description);
+
+    /// <summary>True when a bank line moves money to/from another of your own accounts or pays an imported card.</summary>
+    public static bool IsOwnTransfer(string description) =>
+        OwnAccountTransfer.IsMatch(description) || BofACardPayment.IsMatch(description);
+
     private static readonly Regex[] Compiled = Rules
         .Select(r => new Regex(r.Pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled))
         .ToArray();

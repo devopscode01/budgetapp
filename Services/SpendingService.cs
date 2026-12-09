@@ -41,7 +41,7 @@ public sealed class SpendingService(BudgetDbContext db)
             .ToListAsync(ct).ConfigureAwait(false);
 
         return txns
-            .Where(t => t.Category != ExpenseCategory.Income)
+            .Where(t => t.Category.IsSpending())
             .GroupBy(t => t.Category)
             .Select(g => new CategoryTotal(g.Key, g.Sum(t => t.Amount), g.Count()))
             .OrderByDescending(c => c.Amount)
@@ -72,8 +72,8 @@ public sealed class SpendingService(BudgetDbContext db)
         return months.Select(m =>
         {
             var mEnd = m.AddMonths(1);
-            var spend = txns.Where(t => t.PostedDate >= m && t.PostedDate < mEnd && t.Category != ExpenseCategory.Income).Sum(t => t.Amount)
-                       + manuals.Where(mx => mx.Month >= m && mx.Month < mEnd && mx.Category != ExpenseCategory.Income).Sum(mx => mx.Amount);
+            var spend = txns.Where(t => t.PostedDate >= m && t.PostedDate < mEnd && t.Category.IsSpending()).Sum(t => t.Amount)
+                       + manuals.Where(mx => mx.Month >= m && mx.Month < mEnd && mx.Category.IsSpending()).Sum(mx => mx.Amount);
             var income = txns.Where(t => t.PostedDate >= m && t.PostedDate < mEnd && t.Category == ExpenseCategory.Income).Sum(t => t.Amount)
                         + manuals.Where(mx => mx.Month >= m && mx.Month < mEnd && mx.Category == ExpenseCategory.Income).Sum(mx => mx.Amount);
             return new MonthTrendPoint(m, spend, income);
@@ -148,7 +148,7 @@ public sealed class SpendingService(BudgetDbContext db)
             .OrderByDescending(c => c.Amount)
             .ToList();
 
-        var total  = categoryTotals.Where(c => c.Category != ExpenseCategory.Income).Sum(c => c.Amount);
+        var total  = categoryTotals.Where(c => c.Category.IsSpending()).Sum(c => c.Amount);
         var income = categoryTotals.Where(c => c.Category == ExpenseCategory.Income).Sum(c => c.Amount);
 
         return new MonthSpendingVm

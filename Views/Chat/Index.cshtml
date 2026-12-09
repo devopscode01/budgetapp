@@ -1,0 +1,143 @@
+@{
+    ViewData["Title"] = "Ask";
+    var configured = ViewBag.Configured is true;
+}
+
+<div class="d-flex align-items-center justify-content-between mb-4 flex-wrap gap-2">
+    <div>
+        <h4 class="fw-bold mb-0" style="letter-spacing:-.02em">Ask about your money</h4>
+        <p class="mb-0" style="font-size:.8125rem;color:var(--tm)">
+            Answers come from your imported transactions. The app does the math; the AI model on your server only words it.
+        </p>
+    </div>
+</div>
+
+@if (!configured)
+{
+    <div class="card"><p class="mb-0" style="color:var(--tm)">The chat isn't set up on this server yet: no Ollama address is configured.</p></div>
+}
+else
+{
+<div class="card chat-card">
+    <div id="chatLog" class="chat-log" aria-live="polite">
+        <div class="chat-empty" id="chatEmpty">
+            <p class="mb-2" style="color:var(--tm)">Try:</p>
+            <div class="d-flex flex-wrap gap-2">
+                <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">How much did we spend last month?</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">What were our biggest categories in the last 3 months?</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">How much have we spent on Amazon this year?</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary chat-suggest">Is our dining spending going up?</button>
+            </div>
+        </div>
+    </div>
+    <form id="chatForm" class="chat-form">
+        @Html.AntiForgeryToken()
+        <input id="chatInput" class="form-control" type="text" maxlength="1000" autocomplete="off"
+               placeholder="Ask a question about your spending…" aria-label="Your question" />
+        <button id="chatSend" class="btn btn-primary" type="submit">Ask</button>
+    </form>
+    <p class="mb-0 mt-2" style="font-size:.75rem;color:var(--tf)">Answers can take up to a minute or two: the model runs on your own server.</p>
+</div>
+}
+
+<style>
+    .chat-card { display:flex; flex-direction:column; min-height:60vh; }
+    .chat-log { flex:1; display:flex; flex-direction:column; gap:.75rem; padding-bottom:1rem; overflow-y:auto; max-height:65vh; }
+    .chat-msg { max-width:85%; padding:.625rem .875rem; border-radius:var(--radius); font-size:.9rem; line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere; }
+    .chat-user { align-self:flex-end; background:var(--brand); color:#fff; }
+    .chat-bot { align-self:flex-start; background:var(--surface-2); color:var(--t1); border:1px solid var(--border); }
+    .chat-bot.chat-error { border-color:var(--red); }
+    .chat-lookups { font-size:.75rem; color:var(--tm); margin-top:.375rem; white-space:normal; }
+    .chat-form { display:flex; gap:.5rem; border-top:1px solid var(--border); padding-top:1rem; }
+    .chat-thinking { color:var(--tm); font-style:italic; }
+</style>
+
+@section Scripts {
+<script>
+(function () {
+    const form = document.getElementById('chatForm');
+    if (!form) return;
+    const log = document.getElementById('chatLog');
+    const input = document.getElementById('chatInput');
+    const send = document.getElementById('chatSend');
+    const token = form.querySelector('input[name="__RequestVerificationToken"]').value;
+    const history = [];
+
+    function bubble(cls, text) {
+        document.getElementById('chatEmpty')?.remove();
+        const div = document.createElement('div');
+        div.className = 'chat-msg ' + cls;
+        div.textContent = text;
+        log.appendChild(div);
+        log.scrollTop = log.scrollHeight;
+        return div;
+    }
+
+    // Shows **bold** from the model as bold, without ever inserting its text as HTML.
+    function setText(el, text) {
+        el.textContent = '';
+        text.split(/(\*\*[^*]+\*\*)/).forEach(part => {
+            if (/^\*\*[^*]+\*\*$/.test(part)) {
+                const b = document.createElement('strong');
+                b.textContent = part.slice(2, -2);
+                el.appendChild(b);
+            } else {
+                el.appendChild(document.createTextNode(part));
+            }
+        });
+    }
+
+    function busy(on) { input.disabled = on; send.disabled = on; send.textContent = on ? 'Working…' : 'Ask'; }
+
+    async function ask(question) {
+        bubble('chat-user', question);
+        const pending = bubble('chat-bot chat-thinking', 'Looking at your numbers…');
+        busy(true);
+        try {
+            const start = await fetch('/Chat/Ask', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'RequestVerificationToken': token },
+                body: JSON.stringify({ question, history })
+            });
+            if (!start.ok) throw new Error('The server refused the question (' + start.status + ').');
+            const { id } = await start.json();
+            let result;
+            for (let i = 0; i < 200; i++) {
+                await new Promise(r => setTimeout(r, 2000));
+                const r = await fetch('/Chat/Result?id=' + encodeURIComponent(id));
+                if (!r.ok) throw new Error('Lost track of the answer. Try asking again.');
+                result = await r.json();
+                if (result.done) break;
+            }
+            if (!result || !result.done) throw new Error('No answer came back. Try again.');
+            pending.classList.remove('chat-thinking');
+            setText(pending, result.answer || '(no answer)');
+            if (result.lookups && result.lookups.length) {
+                const note = document.createElement('div');
+                note.className = 'chat-lookups';
+                note.textContent = 'Looked up: ' + result.lookups.join(' · ');
+                pending.appendChild(note);
+            }
+            history.push({ role: 'user', content: question }, { role: 'assistant', content: result.answer || '' });
+        } catch (e) {
+            pending.classList.remove('chat-thinking');
+            pending.classList.add('chat-error');
+            pending.textContent = e.message;
+        } finally {
+            busy(false);
+            input.focus();
+            log.scrollTop = log.scrollHeight;
+        }
+    }
+
+    form.addEventListener('submit', e => {
+        e.preventDefault();
+        const q = input.value.trim();
+        if (!q) return;
+        input.value = '';
+        ask(q);
+    });
+    document.querySelectorAll('.chat-suggest').forEach(b => b.addEventListener('click', () => ask(b.textContent)));
+})();
+</script>
+}

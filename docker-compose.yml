@@ -14,11 +14,16 @@ services:
       Keycloak__ClientSecret: ${KEYCLOAK_CLIENT_SECRET:?Set KEYCLOAK_CLIENT_SECRET in .env}
       Keycloak__AdminUsername: admin
       Keycloak__AdminPassword: ${KEYCLOAK_ADMIN_PASSWORD:?Set KEYCLOAK_ADMIN_PASSWORD in .env}
+      # "Ask" chat: foryounotes' Ollama, reached over the small ollama-shared network
+      # (create once: docker network create ollama-shared). It already has qwen2.5:7b.
+      Chat__OllamaUrl: ${CHAT_OLLAMA_URL:-http://foryounotes-ollama:11434}
+      Chat__Model: ${CHAT_MODEL:-qwen2.5:7b}
     volumes:
       - ./Data:/app/Data
     networks:
       - default
       - ollama-net
+      - ollama-shared
 
   cloudflared:
     image: cloudflare/cloudflared:latest
@@ -32,4 +37,7 @@ networks:
   ollama-net:
     external: true
     name: thenotebook_notebook-network
+  ollama-shared:
+    external: true
+    name: ollama-shared
 

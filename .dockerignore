@@ -10,3 +10,7 @@
 keycloak/
 docker-compose.yml
 .env
+# runtime data lives on the mounted volume, never in the image
+Data/*.db*
+Data/keys/
+Data/Statements/

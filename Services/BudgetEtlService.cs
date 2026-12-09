@@ -290,7 +290,7 @@ public sealed class BudgetEtlService(
             var files = paths.ToList();
             var pendingHashes = new HashSet<string>(StringComparer.Ordinal);
             // Content keys (date|amount|description) used as secondary dedup to catch same file at different paths
-            var pendingContentKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var pendingContentKeys = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             run.FilesSeen = files.Count;
             log.AppendLine($"PDF files in scope: {files.Count}");
 
@@ -445,100 +445,82 @@ public sealed class BudgetEtlService(
     /// Normalize so positive means money out (expense), using the sign convention of each institution.
     /// BofA, txt exports, and OCR all use negative = debit convention so we take Abs().
     /// </summary>
-    private static decimal ToExpenseAmount(decimal signedFromStatement, StatementSource source)
-    {
-        return source switch
-        {
-            StatementSource.ChaseCredit => signedFromStatement <= 0 ? 0m : signedFromStatement,
-            StatementSource.BankOfAmerica or
-            StatementSource.BofATextExport or
-            StatementSource.OcrScreenshot => Math.Abs(signedFromStatement),
-            _ => signedFromStatement < 0 ? decimal.Negate(signedFromStatement) : signedFromStatement
-        };
-    }
-
+    /// <summary>
+    /// Turns statement lines into transactions. Amounts are normalized to "money out is positive":
+    /// <list type="bullet">
+    /// <item>Spending: positive, in its category.</item>
+    /// <item>Card refunds/returns: negative, in the merchant's category, so they reduce spending.</item>
+    /// <item>Payments arriving on a card: skipped (the bank-side withdrawal records the transfer).</item>
+    /// <item>Bank deposits: Income, unless they come from another of your own accounts (Transfer).</item>
+    /// <item>Bank withdrawals to your own accounts or imported cards: Transfer (not spending).</item>
+    /// </list>
+    /// Identical lines in one file (two same-price coffees on the same day) are kept as separate transactions;
+    /// re-importing the same data (or the same period in another format) is skipped.
+    /// </summary>
     private async Task<(int Inserted, int Skipped)> PersistLinesAsync(
         IReadOnlyList<RawStatementLine> lines,
         StatementSource source,
         string sourceRef,
         string userId,
         HashSet<string> pendingHashes,
-        HashSet<string> pendingContentKeys,
+        Dictionary<string, int> insertedThisRun,
         CancellationToken ct)
     {
         var inserted = 0;
         var skipped = 0;
+        var isCard = source.IsCard();
+        var occurrences = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        var userCats = await db.UserCategories
+            .Where(c => c.UserId == userId && c.Keywords != "")
+            .AsNoTracking()
+            .ToListAsync(ct).ConfigureAwait(false);
 
         foreach (var line in lines)
         {
-            var isIncome = line.SignedAmount > 0 && source is
-                StatementSource.BankOfAmerica or
-                StatementSource.BofATextExport or
-                StatementSource.OcrScreenshot;
-            var expenseAmount = ToExpenseAmount(line.SignedAmount, source);
-            if (expenseAmount <= 0) continue;
+            var moneyOut = isCard ? line.SignedAmount : -line.SignedAmount;
+            if (moneyOut == 0) continue;
+            if (isCard && moneyOut < 0 && ExpenseClassifier.IsCardPaymentReceived(line.Description)) continue;
 
-            var hash = ExpenseClassifier.ComputeDedupeHash(line.Date, expenseAmount, line.Description, sourceRef, userId);
+            var bankDeposit = !isCard && moneyOut < 0;
+            var refund      = isCard && moneyOut < 0;
+            // Refunds keep their sign so they net against spending; everything else is stored positive.
+            var amount = refund ? moneyOut : Math.Abs(moneyOut);
+
             var clampedDesc = ClampForParsedDescription(line.Description);
-            var descPrefix = DescDedupePrefix(clampedDesc);
-            var contentKey = $"{line.Date:O}|{expenseAmount.ToString(CultureInfo.InvariantCulture)}|{descPrefix}|{userId}";
+            var descPrefix  = DescDedupePrefix(clampedDesc);
             var likePattern = descPrefix.Replace("%", @"\%") + "%";
+            var contentKey  = $"{line.Date:O}|{amount.ToString(CultureInfo.InvariantCulture)}|{descPrefix}|{userId}";
 
-            // AI learning: use manually overridden category from a past import if description prefix matches
-            var learnedCat = isIncome ? null : await db.ParsedTransactions
-                .Where(t => t.UserId == userId && t.CategoryOverridden && EF.Functions.Like(t.Description, likePattern))
-                .Select(t => (ExpenseCategory?)t.Category)
-                .FirstOrDefaultAsync(ct).ConfigureAwait(false);
-
-            // User-defined category keyword matching (runs before default classifier)
-            ExpenseCategory? userCatMatch = null;
-            if (!isIncome && learnedCat is null)
-            {
-                var userCats = await db.UserCategories
-                    .Where(c => c.UserId == userId && c.Keywords != "")
-                    .AsNoTracking()
-                    .ToListAsync(ct).ConfigureAwait(false);
-
-                var descLower = line.Description.ToLowerInvariant();
-                foreach (var uc in userCats.OrderBy(c => c.SortOrder).ThenBy(c => c.Id))
-                {
-                    var keywords = uc.Keywords.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-                    if (keywords.Any(kw => descLower.Contains(kw.ToLowerInvariant())))
-                    {
-                        userCatMatch = (ExpenseCategory)uc.Id;
-                        break;
-                    }
-                }
-            }
-
-            var cat = isIncome
-                ? ExpenseCategory.Income
-                : learnedCat ?? userCatMatch ?? classifier.Classify(line.Description, expenseAmount, source);
-
-            if (pendingHashes.Contains(hash) ||
-                pendingContentKeys.Contains(contentKey) ||
-                await db.ParsedTransactions.AnyAsync(t => t.DedupeHash == hash, ct).ConfigureAwait(false) ||
-                await db.ParsedTransactions.AnyAsync(t =>
+            // The n-th identical line in this file is new only if we don't already hold n of them.
+            var occurrence = occurrences[contentKey] = occurrences.GetValueOrDefault(contentKey) + 1;
+            var alreadyHeld = await db.ParsedTransactions.CountAsync(t =>
                     t.UserId == userId &&
                     t.PostedDate == line.Date &&
-                    t.Amount == expenseAmount &&
-                    t.Description == clampedDesc, ct).ConfigureAwait(false) ||
-                await db.ParsedTransactions.AnyAsync(t =>
-                    t.UserId == userId &&
-                    t.PostedDate == line.Date &&
-                    t.Amount == expenseAmount &&
-                    EF.Functions.Like(t.Description, likePattern), ct).ConfigureAwait(false))
+                    t.Amount == amount &&
+                    (t.Description == clampedDesc || EF.Functions.Like(t.Description, likePattern)), ct)
+                .ConfigureAwait(false) + insertedThisRun.GetValueOrDefault(contentKey);
+
+            var hash = ExpenseClassifier.ComputeDedupeHash(
+                line.Date, amount, line.Description, occurrence > 1 ? $"{sourceRef}#{occurrence}" : sourceRef, userId);
+
+            if (occurrence <= alreadyHeld ||
+                pendingHashes.Contains(hash) ||
+                await db.ParsedTransactions.AnyAsync(t => t.DedupeHash == hash, ct).ConfigureAwait(false))
             {
                 skipped++;
                 continue;
             }
+
+            var cat = await CategorizeAsync(line.Description, likePattern, amount, source, bankDeposit, userId, userCats, ct)
+                .ConfigureAwait(false);
 
             db.ParsedTransactions.Add(new ParsedTransaction
             {
                 UserId = userId,
                 PostedDate = line.Date,
                 Description = clampedDesc,
-                Amount = expenseAmount,
+                Amount = amount,
                 Category = cat,
                 Source = source,
                 SourceFileName = ClampForSourceFileName(sourceRef),
@@ -546,18 +528,79 @@ public sealed class BudgetEtlService(
                 CategoryOverridden = false
             });
             pendingHashes.Add(hash);
-            pendingContentKeys.Add(contentKey);
+            insertedThisRun[contentKey] = insertedThisRun.GetValueOrDefault(contentKey) + 1;
             inserted++;
         }
 
         return (inserted, skipped);
     }
 
+    private async Task<ExpenseCategory> CategorizeAsync(
+        string description, string likePattern, decimal amount, StatementSource source, bool bankDeposit,
+        string userId, IReadOnlyList<UserCategory> userCats, CancellationToken ct)
+    {
+        // A category the user picked by hand for a similar line earlier wins, if it fits the direction of money.
+        var learned = await db.ParsedTransactions
+            .Where(t => t.UserId == userId && t.CategoryOverridden && EF.Functions.Like(t.Description, likePattern))
+            .Select(t => (ExpenseCategory?)t.Category)
+            .FirstOrDefaultAsync(ct).ConfigureAwait(false);
+
+        if (bankDeposit)
+        {
+            if (learned is ExpenseCategory.Income or ExpenseCategory.Transfer) return learned.Value;
+            return ExpenseClassifier.IsOwnTransfer(description) ? ExpenseCategory.Transfer : ExpenseCategory.Income;
+        }
+
+        if (learned is { } l && l != ExpenseCategory.Income) return l;
+
+        var descLower = description.ToLowerInvariant();
+        foreach (var uc in userCats.OrderBy(c => c.SortOrder).ThenBy(c => c.Id))
+        {
+            var keywords = uc.Keywords.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (keywords.Any(kw => descLower.Contains(kw.ToLowerInvariant())))
+                return (ExpenseCategory)uc.Id;
+        }
+
+        if (!source.IsCard() && ExpenseClassifier.IsOwnTransfer(description))
+            return ExpenseCategory.Transfer;
+
+        return classifier.Classify(description, Math.Abs(amount), source);
+    }
+
+    public sealed record CsvImportResult(string FileName, StatementSource Source, int Inserted, int Skipped, string? Error);
+
+    /// <summary>Imports Chase / Bank of America activity CSVs. Each file is parsed and saved straight away.</summary>
+    public async Task<IReadOnlyList<CsvImportResult>> ImportCsvFilesAsync(
+        IReadOnlyList<(string FileName, string Text)> files, string userId, CancellationToken ct)
+    {
+        var results = new List<CsvImportResult>();
+        var pendingHashes = new HashSet<string>(StringComparer.Ordinal);
+        var insertedThisRun = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var total = 0;
+        foreach (var (fileName, text) in files)
+        {
+            if (!CsvStatementParser.TryParse(text, out var source, out var lines, out var error))
+            {
+                results.Add(new CsvImportResult(fileName, StatementSource.Unknown, 0, 0, error));
+                continue;
+            }
+            // Same sourceRef per bank format, so re-downloading an overlapping date range doesn't double up.
+            var (inserted, skipped) = await PersistLinesAsync(
+                lines, source, $"csv:{source}", userId, pendingHashes, insertedThisRun, ct).ConfigureAwait(false);
+            results.Add(new CsvImportResult(fileName, source, inserted, skipped, null));
+            total += inserted;
+        }
+        if (total > 0)
+            await AutoMatchBillsAsync(userId, new StringBuilder(), ct).ConfigureAwait(false);
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+        return results;
+    }
+
     public async Task<(int Inserted, int Skipped)> ImportTxtAsync(string text, string userId, CancellationToken ct)
     {
         var lines = StatementLineParser.Parse(StatementSource.BofATextExport, text, DateTime.UtcNow.Year);
         var pendingHashes = new HashSet<string>(StringComparer.Ordinal);
-        var pendingContentKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var pendingContentKeys = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var (inserted, skipped) = await PersistLinesAsync(
             lines, StatementSource.BofATextExport, "txt_import", userId, pendingHashes, pendingContentKeys, ct).ConfigureAwait(false);
         if (inserted > 0)
@@ -569,7 +612,7 @@ public sealed class BudgetEtlService(
     public async Task<(int Inserted, int Skipped)> ImportFromOcrAsync(IReadOnlyList<RawStatementLine> lines, string userId, CancellationToken ct)
     {
         var pendingHashes = new HashSet<string>(StringComparer.Ordinal);
-        var pendingContentKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var pendingContentKeys = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var (inserted, skipped) = await PersistLinesAsync(
             lines, StatementSource.OcrScreenshot, "screenshot_import", userId, pendingHashes, pendingContentKeys, ct).ConfigureAwait(false);
         if (inserted > 0)

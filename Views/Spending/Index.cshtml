@@ -38,7 +38,7 @@
     }
 
     var spendCats = Model.CategoryTotals
-        .Where(c => c.Category != ExpenseCategory.Income)
+        .Where(c => c.Category.IsSpending())
         .OrderByDescending(c => c.Amount)
         .ToList();
 

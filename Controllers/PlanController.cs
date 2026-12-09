@@ -62,7 +62,7 @@ public sealed class PlanController(
         var actualVm = await spending.GetMonthAsync(month, hids, ct).ConfigureAwait(false);
         var actualIncome = actualVm.CategoryTotals.FirstOrDefault(c => c.Category == ExpenseCategory.Income)?.Amount ?? 0m;
         var actualMap = actualVm.CategoryTotals
-            .Where(c => c.Category != ExpenseCategory.Income)
+            .Where(c => c.Category.IsSpending())
             .ToDictionary(c => (int)c.Category, c => c.Amount);
 
         var rowCategoryIds = goalMap.Keys.Concat(actualMap.Keys).Distinct().ToList();
